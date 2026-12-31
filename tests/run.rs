@@ -61,3 +61,26 @@ fn smpl_limits_assignments_and_estimation() {
     let commands = expand("wfopen d.csv\nsmpl 2002 @last\nls x c year", &folder).unwrap();
     assert!(execute(&commands, &folder).unwrap().contains("observations: 3"));
 }
+
+#[test]
+fn smpl_with_dates_and_conditions() {
+    let folder = std::env::temp_dir().join("rustviews_dates_test");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(
+        folder.join("d.csv"),
+        "date,x\n2000-10-01,1\n2001-01-01,2\n2001-04-01,NA\n2001-10-01,4\n2002-01-01,5\n",
+    )
+    .unwrap();
+    let folder = folder.display().to_string();
+    let run = |program: &str| {
+        let commands = expand(program, &folder).unwrap();
+        execute(&commands, &folder).unwrap()
+    };
+
+    // a year covers all of its quarters; a missing x fails the condition
+    let program = "wfopen d.csv\nsmpl 2001 2001 if x > 1 and not x = 4\nseries y = 1";
+    assert_eq!(run(program), "x,y\n1,NA\n2,1\nNA,NA\n4,NA\n5,NA\n");
+
+    let program = "wfopen d.csv\nsmpl 2001q4 @last\nseries y = x >= 5 or x < 2";
+    assert_eq!(run(program), "x,y\n1,NA\n2,NA\nNA,NA\n4,0\n5,1\n");
+}

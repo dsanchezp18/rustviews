@@ -5,6 +5,7 @@ use std::collections::HashMap;
 
 mod arithmetic;
 mod condition;
+mod periods;
 mod regression;
 mod source;
 mod strings;

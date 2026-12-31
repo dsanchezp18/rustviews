@@ -1,5 +1,6 @@
-//! Expressions over numbers and series: `+ - * / ^`, parentheses, lags such as
-//! `x(-1)` and a few functions. A missing value is NaN.
+//! Expressions over numbers and series: `+ - * / ^`, comparisons, `and`, `or`,
+//! `not`, parentheses, lags such as `x(-1)` and a few functions. A missing value
+//! is NaN, and a comparison with a missing value is missing.
 
 use std::collections::HashMap;
 
@@ -30,14 +31,14 @@ struct Parser<'a> {
 
 impl<'a> Parser<'a> {
     fn new(text: &'a str, series: Option<&'a Series>) -> Self {
-        let characters = text.chars().filter(|c| !c.is_whitespace()).collect();
+        let characters = text.trim_end().chars().collect();
         Parser { text, characters, position: 0, series, t: 0 }
     }
 
     fn value_at(&mut self, t: isize) -> Result<f64, String> {
         self.position = 0;
         self.t = t;
-        let value = self.sum()?;
+        let value = self.either()?;
         if self.position == self.characters.len() {
             Ok(value)
         } else {
@@ -45,8 +46,81 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn peek(&self) -> Option<char> {
+    /// The next character, skipping spaces.
+    fn peek(&mut self) -> Option<char> {
+        while self.raw().is_some_and(char::is_whitespace) {
+            self.position += 1;
+        }
+        self.raw()
+    }
+
+    fn raw(&self) -> Option<char> {
         self.characters.get(self.position).copied()
+    }
+
+    /// Consume `word` if it comes next as a whole word.
+    fn keyword(&mut self, word: &str) -> bool {
+        self.peek();
+        let end = self.position + word.len();
+        let found = self.characters.get(self.position..end).is_some_and(|next| {
+            next.iter().collect::<String>().eq_ignore_ascii_case(word)
+        });
+        let ends = !self
+            .characters
+            .get(end)
+            .is_some_and(|c| c.is_alphanumeric() || *c == '_');
+        if found && ends {
+            self.position = end;
+        }
+        found && ends
+    }
+
+    fn either(&mut self) -> Result<f64, String> {
+        let mut value = self.both()?;
+        while self.keyword("or") {
+            let next = self.both()?;
+            value = logic(value, next, value != 0.0 || next != 0.0);
+        }
+        Ok(value)
+    }
+
+    fn both(&mut self) -> Result<f64, String> {
+        let mut value = self.negation()?;
+        while self.keyword("and") {
+            let next = self.negation()?;
+            value = logic(value, next, value != 0.0 && next != 0.0);
+        }
+        Ok(value)
+    }
+
+    fn negation(&mut self) -> Result<f64, String> {
+        if self.keyword("not") {
+            let value = self.negation()?;
+            return Ok(logic(value, value, value == 0.0));
+        }
+        self.comparison()
+    }
+
+    fn comparison(&mut self) -> Result<f64, String> {
+        let left = self.sum()?;
+        let Some(first @ ('=' | '<' | '>')) = self.peek() else {
+            return Ok(left);
+        };
+        self.position += 1;
+        let second = self.raw().filter(|c| {
+            matches!((first, *c), ('<', '>') | ('<', '=') | ('>', '='))
+        });
+        self.position += usize::from(second.is_some());
+        let right = self.sum()?;
+        let holds = match (first, second) {
+            ('<', Some('>')) => left != right,
+            ('<', Some(_)) => left <= right,
+            ('>', Some(_)) => left >= right,
+            ('=', _) => left == right,
+            ('<', None) => left < right,
+            _ => left > right,
+        };
+        Ok(logic(left, right, holds))
     }
 
     fn expect(&mut self, wanted: char) -> Result<(), String> {
@@ -99,7 +173,7 @@ impl<'a> Parser<'a> {
             }
             Some('(') => {
                 self.position += 1;
-                let value = self.sum()?;
+                let value = self.either()?;
                 self.expect(')')?;
                 Ok(value)
             }
@@ -109,8 +183,9 @@ impl<'a> Parser<'a> {
     }
 
     fn number(&mut self) -> Result<f64, String> {
+        self.peek();
         let start = self.position;
-        while self.peek().is_some_and(|d| d.is_ascii_digit() || d == '.') {
+        while self.raw().is_some_and(|d| d.is_ascii_digit() || d == '.') {
             self.position += 1;
         }
         let number: String = self.characters[start..self.position].iter().collect();
@@ -123,7 +198,7 @@ impl<'a> Parser<'a> {
     fn named(&mut self) -> Result<f64, String> {
         let start = self.position;
         self.position += 1;
-        while self.peek().is_some_and(|c| c.is_alphanumeric() || c == '_') {
+        while self.raw().is_some_and(|c| c.is_alphanumeric() || c == '_') {
             self.position += 1;
         }
         let name: String = self.characters[start..self.position].iter().collect();
@@ -177,5 +252,14 @@ impl<'a> Parser<'a> {
         };
         self.expect(')')?;
         Ok(value)
+    }
+}
+
+/// The result of a comparison or logical operation on `a` and `b`.
+fn logic(a: f64, b: f64, holds: bool) -> f64 {
+    if a.is_nan() || b.is_nan() {
+        f64::NAN
+    } else {
+        f64::from(u8::from(holds))
     }
 }

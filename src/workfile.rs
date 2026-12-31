@@ -4,7 +4,7 @@ use std::{fs, path::Path};
 
 use crate::{
     arithmetic::{self, Series},
-    regression, strings,
+    periods, regression, strings,
 };
 
 #[derive(Default)]
@@ -93,41 +93,90 @@ impl Workfile {
         }
     }
 
-    /// `smpl @all`, or one or more `start end` pairs such as `2001q1 @last`.
+    /// `smpl @all`, one or more `start end` pairs such as `2001q1 @last`, and an
+    /// optional `if` condition after them.
     fn set_sample(&mut self, specification: &str) -> Result<(), String> {
         if self.length == 0 {
             return Err("no data has been loaded".into());
         }
-        let words: Vec<&str> = specification.split_whitespace().collect();
-        if words.iter().any(|word| word.eq_ignore_ascii_case("if")) {
-            return Err("smpl with 'if' is not supported yet".into());
-        }
-        if matches!(words.as_slice(), [all] if all.eq_ignore_ascii_case("@all")) {
-            self.sample = vec![true; self.length];
-            return Ok(());
-        }
-        if words.is_empty() || words.len() % 2 != 0 {
-            return Err("smpl needs start and end pairs".into());
-        }
-
-        let position = |word: &str| match word.to_ascii_lowercase().as_str() {
-            "@first" => Ok(0),
-            "@last" => Ok(self.length - 1),
-            wanted => self
-                .labels
-                .iter()
-                .position(|label| label.eq_ignore_ascii_case(wanted))
-                .ok_or_else(|| format!("unknown observation: {word}")),
-        };
-        let mut sample = vec![false; self.length];
-        for pair in words.chunks(2) {
-            let (start, end) = (position(pair[0])?, position(pair[1])?);
-            if start > end {
-                return Err("sample starts after it ends".into());
+        let lower = specification.to_ascii_lowercase();
+        let (ranges, condition) = match lower.split_once("if ") {
+            Some((ranges, _)) if ranges.is_empty() || ranges.ends_with(char::is_whitespace) => {
+                (&specification[..ranges.len()], Some(&specification[ranges.len() + 3..]))
             }
-            sample[start..=end].iter_mut().for_each(|included| *included = true);
+            _ => (specification, None),
+        };
+        let words: Vec<&str> = ranges.split_whitespace().collect();
+
+        let mut sample = if matches!(words.as_slice(), [all] if all.eq_ignore_ascii_case("@all")) {
+            vec![true; self.length]
+        } else if words.is_empty() {
+            // which range EViews assumes here has not been checked
+            return Err("put a range such as @all before 'if'".into());
+        } else if words.len() % 2 != 0 {
+            return Err("smpl needs start and end pairs".into());
+        } else {
+            let mut sample = vec![false; self.length];
+            for pair in words.chunks(2) {
+                self.add_range(&mut sample, pair[0], pair[1])?;
+            }
+            sample
+        };
+
+        if let Some(condition) = condition {
+            let holds = arithmetic::evaluate_series(condition, &self.series, self.length)?;
+            for (included, value) in sample.iter_mut().zip(holds) {
+                *included &= value.is_finite() && value != 0.0;
+            }
         }
         self.sample = sample;
+        Ok(())
+    }
+
+    /// Include the observations from `start` to `end`. Dates are compared as
+    /// dates, so `2001 2002` covers every quarter of both years.
+    fn add_range(&self, sample: &mut [bool], start: &str, end: &str) -> Result<(), String> {
+        let dates: Option<Vec<u32>> = self
+            .labels
+            .iter()
+            .map(|label| periods::days(label).map(|(first, _)| first))
+            .collect();
+        let exact = |word: &str| match word.to_ascii_lowercase().as_str() {
+            "@first" => Some(0),
+            "@last" => Some(self.length - 1),
+            wanted => self.labels.iter().position(|l| l.eq_ignore_ascii_case(wanted)),
+        };
+        let unknown = |word: &str| format!("unknown observation: {word}");
+
+        match dates {
+            Some(dates) => {
+                let bound = |word: &str, is_end: bool| match exact(word) {
+                    Some(at) if word.starts_with('@') => Ok(dates[at]),
+                    _ => periods::days(word)
+                        .map(|(first, last)| if is_end { last } else { first })
+                        .ok_or_else(|| unknown(word)),
+                };
+                let (from, to) = (bound(start, false)?, bound(end, true)?);
+                let mut any = false;
+                for (included, date) in sample.iter_mut().zip(dates) {
+                    if (from..=to).contains(&date) {
+                        *included = true;
+                        any = true;
+                    }
+                }
+                if !any {
+                    return Err(format!("no observations between {start} and {end}"));
+                }
+            }
+            None => {
+                let from = exact(start).ok_or_else(|| unknown(start))?;
+                let to = exact(end).ok_or_else(|| unknown(end))?;
+                if from > to {
+                    return Err("sample starts after it ends".into());
+                }
+                sample[from..=to].iter_mut().for_each(|included| *included = true);
+            }
+        }
         Ok(())
     }
 
