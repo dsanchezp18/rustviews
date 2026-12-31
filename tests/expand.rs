@@ -63,3 +63,29 @@ fn string_functions() {
         ]
     );
 }
+
+#[test]
+fn subroutines_receive_and_return_values() {
+    let program = r#"
+        !n = 1
+        call add(!n, "gdp")
+        series y{!n}
+        stop
+        subroutine add(scalar !x, string %name)
+            !x = !x + 1
+            series {%name}{!x}
+        endsub
+    "#;
+    assert_eq!(expand(program, "").unwrap(), ["series gdp2", "series y2"]);
+}
+
+#[test]
+fn include_reads_from_the_program_folder() {
+    let folder = std::env::temp_dir().join("rustviews_include_test");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("shared.prg"), "%x = \"gdp\"\n").unwrap();
+
+    let program = "include shared\nseries {%x}";
+    let folder = folder.display().to_string();
+    assert_eq!(expand(program, &folder).unwrap(), ["series gdp"]);
+}

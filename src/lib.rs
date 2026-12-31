@@ -1,113 +1,167 @@
-//! First stage of the interpreter: comments, replacement variables and `for`
-//! loops. The result is the flat list of commands a program would run.
+//! First stage of the interpreter: replacement variables, `for` loops,
+//! `include` and subroutines. The result is the flat list of commands a program would run.
 
 use std::collections::HashMap;
 
 mod arithmetic;
+mod source;
 mod strings;
+
+use source::{first_word, Line, Subroutine};
 
 type Vars = HashMap<String, String>;
 
-// Control flow that changes which lines run. Passing these through would give
-// wrong results, so they stop the program until they are implemented.
-const UNSUPPORTED: [&str; 8] = [
-    "if", "else", "endif", "while", "wend", "subroutine", "call", "include",
+const UNSUPPORTED: [&str; 7] = [
+    "if", "else", "endif", "while", "wend", "return", "exitloop",
 ];
 
-struct Line {
-    number: usize,
-    text: String,
-}
+// stops a subroutine that calls itself
+const MAX_CALL_DEPTH: usize = 64;
 
-/// `run_path` is the program's folder, which `@runpath` returns.
+/// `run_path` is the program's folder, which `@runpath` returns and `include`
+/// paths are relative to.
 pub fn expand(source: &str, run_path: &str) -> Result<Vec<String>, String> {
-    let mut output = Vec::new();
-    let mut vars = Vars::from([("@runpath".to_string(), run_path.to_string())]);
-    run(&read_lines(source), &mut vars, &mut output)?;
-    Ok(output)
+    let lines = source::read(source, run_path)?;
+    let (main, subroutines) = source::split_subroutines(lines)?;
+    let mut program = Program {
+        subroutines,
+        vars: Vars::from([("@runpath".to_string(), run_path.to_string())]),
+        output: Vec::new(),
+        depth: 0,
+    };
+    program.run(&main)?;
+    Ok(program.output)
 }
 
-/// Drop comments and blank lines, and join lines that end in ` _`.
-fn read_lines(source: &str) -> Vec<Line> {
-    let mut lines = Vec::new();
-    let mut pending: Option<Line> = None;
-
-    for (index, raw) in source.lines().enumerate() {
-        let code = strip_comment(raw).trim();
-        let mut line = pending.take().unwrap_or(Line {
-            number: index + 1,
-            text: String::new(),
-        });
-
-        if code == "_" || code.ends_with(" _") {
-            line.text.push_str(&code[..code.len() - 1]);
-            pending = Some(line);
-            continue;
-        }
-        line.text.push_str(code);
-        if !line.text.is_empty() {
-            lines.push(line);
-        }
-    }
-    lines.extend(pending);
-    lines
+struct Program {
+    subroutines: HashMap<String, Subroutine>,
+    vars: Vars,
+    output: Vec<String>,
+    depth: usize,
 }
 
-/// An apostrophe starts a comment unless it is inside double quotes.
-fn strip_comment(line: &str) -> &str {
-    let mut quoted = false;
-    for (position, character) in line.char_indices() {
-        match character {
-            '"' => quoted = !quoted,
-            '\'' if !quoted => return &line[..position],
-            _ => {}
-        }
-    }
-    line
+/// Whether the program goes on or reached `stop`.
+#[derive(PartialEq)]
+enum Flow {
+    Continue,
+    Stop,
 }
 
-fn first_word(text: &str) -> String {
-    text.split_whitespace()
-        .next()
-        .unwrap_or("")
-        .to_ascii_lowercase()
-}
+impl Program {
+    fn run(&mut self, lines: &[Line]) -> Result<Flow, String> {
+        let mut index = 0;
+        while index < lines.len() {
+            let line = &lines[index];
+            let keyword = first_word(&line.text);
 
-fn run(lines: &[Line], vars: &mut Vars, output: &mut Vec<String>) -> Result<(), String> {
-    let mut index = 0;
-    while index < lines.len() {
-        let line = &lines[index];
-        let at = |message: String| format!("line {}: {message}", line.number);
-        let keyword = first_word(&line.text);
-
-        if keyword == "for" {
-            let end = matching_next(lines, index).ok_or_else(|| at("for without next".into()))?;
-            let header = substitute(line.text[3..].trim(), vars, true).map_err(at)?;
-            let (name, values) = loop_values(&header).map_err(at)?;
-            for value in values {
-                vars.insert(name.clone(), value);
-                run(&lines[index + 1..end], vars, output)?;
+            if keyword == "for" {
+                let end = matching_next(lines, index)
+                    .ok_or_else(|| line.error("for without next"))?;
+                let header = substitute(line.text[3..].trim(), &self.vars, true)
+                    .map_err(|e| line.error(e))?;
+                let (name, values) = loop_values(&header).map_err(|e| line.error(e))?;
+                for value in values {
+                    self.vars.insert(name.clone(), value);
+                    if self.run(&lines[index + 1..end])? == Flow::Stop {
+                        return Ok(Flow::Stop);
+                    }
+                }
+                index = end + 1;
+                continue;
             }
-            index = end + 1;
-            continue;
+            index += 1;
+
+            if keyword == "next" {
+                return Err(line.error("next without for"));
+            }
+            if keyword == "stop" {
+                return Ok(Flow::Stop);
+            }
+            if keyword == "call" {
+                if self.call(line)? == Flow::Stop {
+                    return Ok(Flow::Stop);
+                }
+                continue;
+            }
+            if UNSUPPORTED.contains(&keyword.as_str()) {
+                return Err(line.error(format!("'{keyword}' is not supported yet")));
+            }
+
+            match assignment(&line.text) {
+                Some((name, expression)) => {
+                    let value = evaluate(&name, expression, &self.vars)
+                        .map_err(|e| line.error(e))?;
+                    self.vars.insert(name, value);
+                }
+                None => {
+                    let command = substitute(&line.text, &self.vars, false)
+                        .map_err(|e| line.error(e))?;
+                    self.output.push(command);
+                }
+            }
         }
-        if keyword == "next" {
-            return Err(at("next without for".into()));
+        Ok(Flow::Continue)
+    }
+
+    /// Run a subroutine. Arguments are passed by reference, so a variable given
+    /// as an argument receives the parameter's final value.
+    fn call(&mut self, line: &Line) -> Result<Flow, String> {
+        let text = line.text["call".len()..].trim();
+        let (name, list) = match text.split_once('(') {
+            Some((name, rest)) => {
+                let list = rest.strip_suffix(')').ok_or_else(|| line.error("missing )"))?;
+                (name, list)
+            }
+            None => (text, ""),
+        };
+        let name = substitute(name.trim(), &self.vars, false)
+            .map_err(|e| line.error(e))?
+            .to_ascii_lowercase();
+        let subroutine = self
+            .subroutines
+            .get(&name)
+            .ok_or_else(|| line.error(format!("unknown subroutine: {name}")))?;
+        let parameters = subroutine.parameters.clone();
+        let body = subroutine.body.clone();
+
+        let mut arguments = strings::split(list, ',').map_err(|e| line.error(e))?;
+        arguments.retain(|argument| !argument.trim().is_empty());
+        if arguments.len() != parameters.len() {
+            return Err(line.error(format!("{name} takes {} arguments", parameters.len())));
         }
-        if UNSUPPORTED.contains(&keyword.as_str()) {
-            return Err(at(format!("'{keyword}' is not supported yet")));
+        let mut values = Vec::new();
+        for (parameter, argument) in parameters.iter().zip(&arguments) {
+            values.push(
+                evaluate(parameter, argument.trim(), &self.vars).map_err(|e| line.error(e))?,
+            );
         }
 
-        match assignment(&line.text) {
-            Some((name, expression)) => {
-                let value = evaluate(&name, expression, vars).map_err(at)?;
-                vars.insert(name, value);
-            }
-            None => output.push(substitute(&line.text, vars, false).map_err(at)?),
+        if self.depth == MAX_CALL_DEPTH {
+            return Err(line.error("subroutine calls are nested too deeply"));
         }
-        index += 1;
+        let saved: Vec<Option<String>> =
+            parameters.iter().map(|p| self.vars.get(p).cloned()).collect();
+        self.vars.extend(parameters.iter().cloned().zip(values));
+        self.depth += 1;
+        let flow = self.run(&body)?;
+        self.depth -= 1;
+
+        let results: Vec<Option<String>> =
+            parameters.iter().map(|p| self.vars.get(p).cloned()).collect();
+        for (parameter, previous) in parameters.iter().zip(saved) {
+            match previous {
+                Some(value) => self.vars.insert(parameter.clone(), value),
+                None => self.vars.remove(parameter),
+            };
+        }
+        for (argument, result) in arguments.iter().zip(results) {
+            let key = argument.trim().to_ascii_lowercase();
+            if let (true, Some(value)) = (self.vars.contains_key(&key), result) {
+                self.vars.insert(key, value);
+            }
+        }
+        Ok(flow)
     }
-    Ok(())
 }
 
 fn matching_next(lines: &[Line], start: usize) -> Option<usize> {
