@@ -34,8 +34,8 @@ fn continuation_quotes_and_step() {
 
 #[test]
 fn unsupported_control_flow_stops_with_line_number() {
-    let error = expand("series y = 1\nif !a > 0 then\nendif", "").unwrap_err();
-    assert_eq!(error, "line 2: 'if' is not supported yet");
+    let error = expand("series y = 1\nwhile !a > 0\nwend", "").unwrap_err();
+    assert_eq!(error, "line 2: 'while' is not supported yet");
 }
 
 #[test]
@@ -88,4 +88,32 @@ fn include_reads_from_the_program_folder() {
     let program = "include shared\nseries {%x}";
     let folder = folder.display().to_string();
     assert_eq!(expand(program, &folder).unwrap(), ["series gdp"]);
+}
+
+#[test]
+fn if_blocks_and_numeric_functions() {
+    let program = r#"
+        %freq = "q"
+        !n = @sqrt(16) + 2^3
+        for !i = 1 to 10
+            if !i > 2 then
+                exitloop
+            endif
+            if @upper(%freq) = "Q" and (!i = 1 or !n < 0) then
+                series first{!n}
+            else
+                series other{!i}
+            endif
+        next
+    "#;
+    assert_eq!(
+        expand(program, "").unwrap(),
+        ["series first12", "series other2"]
+    );
+}
+
+#[test]
+fn conditions_on_workfile_objects_stop_the_program() {
+    let error = expand("if @isobject(%a) then\nendif", "").unwrap_err();
+    assert!(error.starts_with("line 1:"), "{error}");
 }

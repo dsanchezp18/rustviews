@@ -1,9 +1,10 @@
 //! First stage of the interpreter: replacement variables, `for` loops,
-//! `include` and subroutines. The result is the flat list of commands a program would run.
+//! `if` blocks, `include` and subroutines. The result is the flat list of commands a program would run.
 
 use std::collections::HashMap;
 
 mod arithmetic;
+mod condition;
 mod source;
 mod strings;
 
@@ -11,9 +12,7 @@ use source::{first_word, Line, Subroutine};
 
 type Vars = HashMap<String, String>;
 
-const UNSUPPORTED: [&str; 7] = [
-    "if", "else", "endif", "while", "wend", "return", "exitloop",
-];
+const UNSUPPORTED: [&str; 2] = ["while", "wend"];
 
 // stops a subroutine that calls itself
 const MAX_CALL_DEPTH: usize = 64;
@@ -40,10 +39,12 @@ struct Program {
     depth: usize,
 }
 
-/// Whether the program goes on or reached `stop`.
+/// What the lines just run ask for next.
 #[derive(PartialEq)]
 enum Flow {
     Continue,
+    ExitLoop,
+    Return,
     Stop,
 }
 
@@ -62,15 +63,54 @@ impl Program {
                 let (name, values) = loop_values(&header).map_err(|e| line.error(e))?;
                 for value in values {
                     self.vars.insert(name.clone(), value);
-                    if self.run(&lines[index + 1..end])? == Flow::Stop {
-                        return Ok(Flow::Stop);
+                    match self.run(&lines[index + 1..end])? {
+                        Flow::Continue => {}
+                        Flow::ExitLoop => break,
+                        other => return Ok(other),
                     }
+                }
+                index = end + 1;
+                continue;
+            }
+            if keyword == "if" {
+                let (otherwise, end) = matching_endif(lines, index)
+                    .ok_or_else(|| line.error("if without endif"))?;
+                let text = line.text[2..].trim();
+                let condition = text
+                    .len()
+                    .checked_sub(5)
+                    .filter(|start| {
+                        text.get(*start..)
+                            .is_some_and(|tail| tail.eq_ignore_ascii_case(" then"))
+                    })
+                    .map(|start| &text[..start])
+                    .ok_or_else(|| line.error("expected 'then' at the end of if"))?;
+
+                let branch = if condition::evaluate(condition, &self.vars)
+                    .map_err(|e| line.error(e))?
+                {
+                    &lines[index + 1..otherwise.unwrap_or(end)]
+                } else {
+                    otherwise.map_or(&lines[end..end], |at| &lines[at + 1..end])
+                };
+                let flow = self.run(branch)?;
+                if flow != Flow::Continue {
+                    return Ok(flow);
                 }
                 index = end + 1;
                 continue;
             }
             index += 1;
 
+            if keyword == "else" || keyword == "endif" {
+                return Err(line.error(format!("{keyword} without if")));
+            }
+            if keyword == "exitloop" {
+                return Ok(Flow::ExitLoop);
+            }
+            if keyword == "return" {
+                return Ok(Flow::Return);
+            }
             if keyword == "next" {
                 return Err(line.error("next without for"));
             }
@@ -160,8 +200,32 @@ impl Program {
                 self.vars.insert(key, value);
             }
         }
-        Ok(flow)
+        // `return` and `exitloop` end at the subroutine; `stop` ends the program
+        Ok(if flow == Flow::Stop {
+            Flow::Stop
+        } else {
+            Flow::Continue
+        })
     }
+}
+
+/// Positions of the `else`, if any, and the `endif` closing the `if` at `start`.
+fn matching_endif(lines: &[Line], start: usize) -> Option<(Option<usize>, usize)> {
+    let (mut depth, mut otherwise) = (0, None);
+    for (index, line) in lines.iter().enumerate().skip(start) {
+        match first_word(&line.text).as_str() {
+            "if" => depth += 1,
+            "else" if depth == 1 => otherwise = Some(index),
+            "endif" => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some((otherwise, index));
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 fn matching_next(lines: &[Line], start: usize) -> Option<usize> {
@@ -195,18 +259,32 @@ fn evaluate(name: &str, expression: &str, vars: &Vars) -> Result<String, String>
         return strings::evaluate(expression, vars);
     }
 
-    // @wcount takes a string, so it is resolved before the arithmetic
+    Ok(number(expression, vars)?.to_string())
+}
+
+/// A numeric expression. `@wcount`, `@len` and `@val` take strings, so they are
+/// resolved before the arithmetic.
+fn number(expression: &str, vars: &Vars) -> Result<f64, String> {
     let mut text = expression.to_string();
-    while let Some(start) = text.to_ascii_lowercase().find("@wcount(") {
-        let open = start + "@wcount(".len();
-        let length = text[open..].find(')').ok_or("missing ) after @wcount")?;
-        let words = strings::evaluate(&text[open..open + length], vars)?;
-        let count = words.split_whitespace().count().to_string();
-        text.replace_range(start..=open + length, &count);
+    for name in ["@wcount(", "@len(", "@val("] {
+        while let Some(start) = text.to_ascii_lowercase().find(name) {
+            let open = start + name.len();
+            let length = text[open..].find(')').ok_or("missing ) after function")?;
+            let argument = strings::evaluate(&text[open..open + length], vars)?;
+            let value = match name {
+                "@wcount(" => argument.split_whitespace().count().to_string(),
+                "@len(" => argument.chars().count().to_string(),
+                _ => argument
+                    .trim()
+                    .parse::<f64>()
+                    .map_err(|_| format!("@val of a non-number: {argument}"))?
+                    .to_string(),
+            };
+            text.replace_range(start..=open + length, &value);
+        }
     }
-    let number = arithmetic::evaluate(&substitute(&text, vars, false)?)
-        .map_err(|error| format!("{error} in: {expression}"))?;
-    Ok(number.to_string())
+    arithmetic::evaluate(&substitute(&text, vars, false)?)
+        .map_err(|error| format!("{error} in: {expression}"))
 }
 
 /// Replace `{%x}`, `{!x}` and bare `%x`, `!x` with their current values.
