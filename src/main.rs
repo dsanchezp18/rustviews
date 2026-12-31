@@ -2,11 +2,14 @@ use std::{env, fs, process::ExitCode};
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
+    if args.first().is_some_and(|command| command == "ui") {
+        return ui(args.get(1).map_or(".", String::as_str));
+    }
     let [command, path] = args.as_slice() else {
-        eprintln!("usage: rustviews expand|run <program.prg>");
+        eprintln!("usage: rustviews expand|run|tidy <program.prg>  or  rustviews ui [folder]");
         return ExitCode::FAILURE;
     };
-    if command != "expand" && command != "run" {
+    if !["expand", "run", "tidy"].contains(&command.as_str()) {
         eprintln!("unknown command: {command}");
         return ExitCode::FAILURE;
     }
@@ -30,6 +33,16 @@ fn main() -> ExitCode {
             lines.iter().for_each(|line| println!("{line}"));
             ExitCode::SUCCESS
         }
+        Ok(lines) if command == "tidy" => match rustviews::translate(&lines) {
+            Ok(script) => {
+                print!("{script}");
+                ExitCode::SUCCESS
+            }
+            Err(error) => {
+                eprintln!("{path}: {error}");
+                ExitCode::FAILURE
+            }
+        },
         Ok(lines) => match rustviews::execute(&lines, &folder) {
             Ok(csv) => {
                 print!("{csv}");
@@ -42,6 +55,25 @@ fn main() -> ExitCode {
         },
         Err(error) => {
             eprintln!("{path}: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Open the interface for the programs and data in `folder`.
+fn ui(folder: &str) -> ExitCode {
+    let folder = match std::path::absolute(folder) {
+        Ok(full) => full.join("").display().to_string(),
+        Err(error) => {
+            eprintln!("{folder}: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let port = env::var("PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(8731);
+    match rustviews::serve(&folder, port) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("cannot open port {port}: {error}");
             ExitCode::FAILURE
         }
     }

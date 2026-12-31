@@ -5,8 +5,13 @@ Prototype: a Rust interpreter for econometrics programs, aiming to run EViews `.
 ```
 cargo run -- expand examples/loops.prg
 cargo run -- run examples/series.prg
+cargo run -- tidy examples/verbs.prg        # .prg to tidyverse R
+Rscript r/to_prg.R script.R                # tidyverse R to .prg
+cargo run -- ui examples   # interface at http://127.0.0.1:8731
 cargo test
 ```
+
+`macros/tidy.prg` holds subroutines in the style of dplyr verbs. Both translators cover a small subset and stop on anything else; neither has been tested with EViews.
 
 ## Not affiliated
 

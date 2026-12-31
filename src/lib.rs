@@ -7,10 +7,14 @@ mod arithmetic;
 mod condition;
 mod periods;
 mod regression;
+mod server;
 mod source;
 mod strings;
+mod tidy;
 mod workfile;
 
+pub use server::serve;
+pub use tidy::translate;
 pub use workfile::execute;
 
 use source::{first_word, Line, Subroutine};
