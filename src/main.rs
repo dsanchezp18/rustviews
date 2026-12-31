@@ -3,10 +3,10 @@ use std::{env, fs, process::ExitCode};
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     let [command, path] = args.as_slice() else {
-        eprintln!("usage: rustviews expand <program.prg>");
+        eprintln!("usage: rustviews expand|run <program.prg>");
         return ExitCode::FAILURE;
     };
-    if command != "expand" {
+    if command != "expand" && command != "run" {
         eprintln!("unknown command: {command}");
         return ExitCode::FAILURE;
     }
@@ -26,10 +26,20 @@ fn main() -> ExitCode {
         .map_or_else(String::new, |folder| folder.display().to_string());
 
     match rustviews::expand(&source, &folder) {
-        Ok(lines) => {
+        Ok(lines) if command == "expand" => {
             lines.iter().for_each(|line| println!("{line}"));
             ExitCode::SUCCESS
         }
+        Ok(lines) => match rustviews::execute(&lines, &folder) {
+            Ok(csv) => {
+                print!("{csv}");
+                ExitCode::SUCCESS
+            }
+            Err(error) => {
+                eprintln!("{path}: {error}");
+                ExitCode::FAILURE
+            }
+        },
         Err(error) => {
             eprintln!("{path}: {error}");
             ExitCode::FAILURE

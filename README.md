@@ -1,9 +1,10 @@
 # rustviews
 
-Prototype: a Rust interpreter for econometrics programs, aiming to run EViews `.prg` files. The first stage expands replacement variables, `for` loops, `if` blocks, `include` and subroutines and prints the commands a program would run. It does not execute them yet.
+Prototype: a Rust interpreter for econometrics programs, aiming to run EViews `.prg` files. The first stage expands replacement variables, `for` loops, `if` blocks, `include` and subroutines and prints the commands a program would run. `run` also loads a CSV file, creates series (lags, `log`, `d`, `dlog`) and prints them as CSV. It does not estimate anything yet.
 
 ```
 cargo run -- expand examples/loops.prg
+cargo run -- run examples/series.prg
 cargo test
 ```
 

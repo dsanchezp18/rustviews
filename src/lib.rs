@@ -7,6 +7,9 @@ mod arithmetic;
 mod condition;
 mod source;
 mod strings;
+mod workfile;
+
+pub use workfile::execute;
 
 use source::{first_word, Line, Subroutine};
 
