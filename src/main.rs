@@ -20,7 +20,12 @@ fn main() -> ExitCode {
         }
     };
 
-    match rustviews::expand(&source) {
+    let folder = std::path::absolute(path)
+        .ok()
+        .and_then(|full| full.parent().map(|parent| parent.join("")))
+        .map_or_else(String::new, |folder| folder.display().to_string());
+
+    match rustviews::expand(&source, &folder) {
         Ok(lines) => {
             lines.iter().for_each(|line| println!("{line}"));
             ExitCode::SUCCESS

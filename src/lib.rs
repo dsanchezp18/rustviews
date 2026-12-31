@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 
 mod arithmetic;
+mod strings;
 
 type Vars = HashMap<String, String>;
 
@@ -18,9 +19,11 @@ struct Line {
     text: String,
 }
 
-pub fn expand(source: &str) -> Result<Vec<String>, String> {
+/// `run_path` is the program's folder, which `@runpath` returns.
+pub fn expand(source: &str, run_path: &str) -> Result<Vec<String>, String> {
     let mut output = Vec::new();
-    run(&read_lines(source), &mut Vars::new(), &mut output)?;
+    let mut vars = Vars::from([("@runpath".to_string(), run_path.to_string())]);
+    run(&read_lines(source), &mut vars, &mut output)?;
     Ok(output)
 }
 
@@ -134,37 +137,22 @@ fn assignment(text: &str) -> Option<(String, &str)> {
 }
 
 fn evaluate(name: &str, expression: &str, vars: &Vars) -> Result<String, String> {
-    if name.starts_with('!') {
-        let number = arithmetic::evaluate(&substitute(expression, vars, false)?)?;
-        return Ok(number.to_string());
+    if !name.starts_with('!') {
+        return strings::evaluate(expression, vars);
     }
 
-    // strings: quoted text and %variables joined with +
-    let mut value = String::new();
-    let mut rest = expression;
-    loop {
-        rest = rest.trim_start();
-        if let Some(inner) = rest.strip_prefix('"') {
-            let (text, tail) = inner.split_once('"').ok_or("unclosed quote")?;
-            value.push_str(text);
-            rest = tail;
-        } else {
-            let end = rest.find('+').unwrap_or(rest.len());
-            let term = rest[..end].trim().to_ascii_lowercase();
-            let known = vars
-                .get(&term)
-                .ok_or_else(|| format!("unsupported string expression: {expression}"))?;
-            value.push_str(known);
-            rest = &rest[end..];
-        }
-        rest = rest.trim_start();
-        if rest.is_empty() {
-            return Ok(value);
-        }
-        rest = rest
-            .strip_prefix('+')
-            .ok_or_else(|| format!("unsupported string expression: {expression}"))?;
+    // @wcount takes a string, so it is resolved before the arithmetic
+    let mut text = expression.to_string();
+    while let Some(start) = text.to_ascii_lowercase().find("@wcount(") {
+        let open = start + "@wcount(".len();
+        let length = text[open..].find(')').ok_or("missing ) after @wcount")?;
+        let words = strings::evaluate(&text[open..open + length], vars)?;
+        let count = words.split_whitespace().count().to_string();
+        text.replace_range(start..=open + length, &count);
     }
+    let number = arithmetic::evaluate(&substitute(&text, vars, false)?)
+        .map_err(|error| format!("{error} in: {expression}"))?;
+    Ok(number.to_string())
 }
 
 /// Replace `{%x}`, `{!x}` and bare `%x`, `!x` with their current values.
