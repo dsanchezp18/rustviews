@@ -1,17 +1,22 @@
-//! The data side of a program: CSV files and series.
+//! The data side of a program: CSV files, series and equations.
 
 use std::{fs, path::Path};
 
-use crate::arithmetic::{self, Series};
+use crate::{
+    arithmetic::{self, Series},
+    regression, strings,
+};
 
 #[derive(Default)]
 struct Workfile {
     names: Vec<String>,
     series: Series,
     length: usize,
+    report: String,
 }
 
-/// Execute expanded commands and return every series as CSV.
+/// Execute expanded commands and return the equation results, then every series
+/// as CSV.
 pub fn execute(commands: &[String], folder: &str) -> Result<String, String> {
     let mut workfile = Workfile::default();
     for command in commands {
@@ -19,15 +24,34 @@ pub fn execute(commands: &[String], folder: &str) -> Result<String, String> {
             .command(command, folder)
             .map_err(|error| format!("{error} in command: {command}"))?;
     }
-    Ok(workfile.to_csv())
+    let csv = workfile.to_csv();
+    Ok(workfile.report + &csv)
 }
 
 impl Workfile {
     fn command(&mut self, command: &str, folder: &str) -> Result<(), String> {
         let (keyword, rest) = command.split_once(char::is_whitespace).unwrap_or((command, ""));
         let rest = rest.trim();
+        let lower = keyword.to_ascii_lowercase();
 
-        match keyword.to_ascii_lowercase().as_str() {
+        // `eq.ls y c x`, where eq names the equation
+        if let Some((name, "ls")) = lower.split_once('.') {
+            return self.least_squares(name, rest);
+        }
+        match lower.as_str() {
+            "ls" => self.least_squares("", rest),
+            "equation" => match rest.split_once(char::is_whitespace) {
+                Some((declared, terms)) => {
+                    let (name, method) = declared.split_once('.').unwrap_or((declared, ""));
+                    if !method.eq_ignore_ascii_case("ls") {
+                        return Err("only least squares is supported".into());
+                    }
+                    self.least_squares(name, terms)
+                }
+                // a declaration without an estimate has nothing to do yet
+                None if !rest.contains('.') => Ok(()),
+                None => Err("equation needs a dependent variable".into()),
+            },
             "wfopen" | "import" => {
                 let file = rest.trim_matches('"');
                 if !file.to_ascii_lowercase().ends_with(".csv") {
@@ -58,6 +82,55 @@ impl Workfile {
             "smpl" if rest.eq_ignore_ascii_case("@all") => Ok(()),
             _ => Err("command not supported yet".into()),
         }
+    }
+
+    /// `ls y c x x(-1)`: rows with any missing value are left out.
+    fn least_squares(&mut self, name: &str, specification: &str) -> Result<(), String> {
+        if self.length == 0 {
+            return Err("no data has been loaded".into());
+        }
+        let terms: Vec<&str> = strings::split(specification, ' ')?
+            .into_iter()
+            .filter(|term| !term.is_empty())
+            .collect();
+        let [dependent, regressors @ ..] = terms.as_slice() else {
+            return Err("ls needs a dependent variable".into());
+        };
+        if regressors.is_empty() {
+            return Err("ls needs at least one regressor".into());
+        }
+
+        let mut columns = Vec::new();
+        for term in &terms {
+            columns.push(if term.eq_ignore_ascii_case("c") {
+                vec![1.0; self.length]
+            } else {
+                arithmetic::evaluate_series(term, &self.series, self.length)?
+            });
+        }
+        let complete: Vec<usize> = (0..self.length)
+            .filter(|&t| columns.iter().all(|column| column[t].is_finite()))
+            .collect();
+        for column in &mut columns {
+            *column = complete.iter().map(|&t| column[t]).collect();
+        }
+        let y = columns.remove(0);
+        let fit = regression::fit(&y, &columns)?;
+
+        let name = if name.is_empty() { "untitled" } else { name };
+        self.report.push_str(&format!(
+            "equation {name}: {dependent} by least squares\nobservations: {}\n\
+             variable,coefficient,std_error,t_statistic\n",
+            y.len()
+        ));
+        for ((term, b), se) in regressors.iter().zip(&fit.coefficients).zip(&fit.std_errors) {
+            self.report.push_str(&format!("{term},{b},{se},{}\n", b / se));
+        }
+        self.report.push_str(&format!(
+            "r_squared,{}\nse_of_regression,{}\n\n",
+            fit.r_squared, fit.se_regression
+        ));
+        Ok(())
     }
 
     fn set(&mut self, name: &str, values: Vec<f64>) {
