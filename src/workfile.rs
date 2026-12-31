@@ -12,6 +12,9 @@ struct Workfile {
     names: Vec<String>,
     series: Series,
     length: usize,
+    // observation labels that `smpl` refers to, and the current sample
+    labels: Vec<String>,
+    sample: Vec<bool>,
     report: String,
 }
 
@@ -65,7 +68,7 @@ impl Workfile {
                 if self.length == 0 {
                     return Err("no data has been loaded".into());
                 }
-                let (name, values) = match rest.split_once('=') {
+                let (name, mut values) = match rest.split_once('=') {
                     Some((name, expression)) => (
                         name.trim(),
                         arithmetic::evaluate_series(expression, &self.series, self.length)?,
@@ -75,13 +78,57 @@ impl Workfile {
                 if name.is_empty() || !name.chars().all(|c| c.is_alphanumeric() || c == '_') {
                     return Err("unsupported series name".into());
                 }
+                // outside the sample a series keeps what it had
+                let previous = self.series.get(&name.to_ascii_lowercase());
+                for (t, value) in values.iter_mut().enumerate() {
+                    if !self.sample[t] {
+                        *value = previous.map_or(f64::NAN, |old| old[t]);
+                    }
+                }
                 self.set(name, values);
                 Ok(())
             }
-            // every observation is already in the sample
-            "smpl" if rest.eq_ignore_ascii_case("@all") => Ok(()),
+            "smpl" => self.set_sample(rest),
             _ => Err("command not supported yet".into()),
         }
+    }
+
+    /// `smpl @all`, or one or more `start end` pairs such as `2001q1 @last`.
+    fn set_sample(&mut self, specification: &str) -> Result<(), String> {
+        if self.length == 0 {
+            return Err("no data has been loaded".into());
+        }
+        let words: Vec<&str> = specification.split_whitespace().collect();
+        if words.iter().any(|word| word.eq_ignore_ascii_case("if")) {
+            return Err("smpl with 'if' is not supported yet".into());
+        }
+        if matches!(words.as_slice(), [all] if all.eq_ignore_ascii_case("@all")) {
+            self.sample = vec![true; self.length];
+            return Ok(());
+        }
+        if words.is_empty() || words.len() % 2 != 0 {
+            return Err("smpl needs start and end pairs".into());
+        }
+
+        let position = |word: &str| match word.to_ascii_lowercase().as_str() {
+            "@first" => Ok(0),
+            "@last" => Ok(self.length - 1),
+            wanted => self
+                .labels
+                .iter()
+                .position(|label| label.eq_ignore_ascii_case(wanted))
+                .ok_or_else(|| format!("unknown observation: {word}")),
+        };
+        let mut sample = vec![false; self.length];
+        for pair in words.chunks(2) {
+            let (start, end) = (position(pair[0])?, position(pair[1])?);
+            if start > end {
+                return Err("sample starts after it ends".into());
+            }
+            sample[start..=end].iter_mut().for_each(|included| *included = true);
+        }
+        self.sample = sample;
+        Ok(())
     }
 
     /// `ls y c x x(-1)`: rows with any missing value are left out.
@@ -109,7 +156,7 @@ impl Workfile {
             });
         }
         let complete: Vec<usize> = (0..self.length)
-            .filter(|&t| columns.iter().all(|column| column[t].is_finite()))
+            .filter(|&t| self.sample[t] && columns.iter().all(|column| column[t].is_finite()))
             .collect();
         for column in &mut columns {
             *column = complete.iter().map(|&t| column[t]).collect();
@@ -159,7 +206,14 @@ impl Workfile {
             return Err("CSV rows have different numbers of fields".into());
         }
 
-        *self = Workfile { length: rows.len(), ..Workfile::default() };
+        // loading data keeps the equation results already reported
+        *self = Workfile {
+            length: rows.len(),
+            labels: labels(&rows),
+            sample: vec![true; rows.len()],
+            report: std::mem::take(&mut self.report),
+            ..Workfile::default()
+        };
         for (column, name) in header.iter().enumerate() {
             let values: Option<Vec<f64>> = rows
                 .iter()
@@ -192,6 +246,24 @@ impl Workfile {
             csv.push('\n');
         }
         csv
+    }
+}
+
+/// The first column names the observations when it holds text such as dates, or
+/// consecutive integers such as years. Otherwise they are numbered from 1.
+fn labels(rows: &[Vec<String>]) -> Vec<String> {
+    let first: Vec<&str> = rows.iter().filter_map(|row| row.first()).map(|c| c.trim()).collect();
+    let is_text = first.iter().all(|cell| cell.parse::<f64>().is_err() && *cell != "NA");
+    let consecutive = first.windows(2).all(|pair| {
+        matches!(
+            (pair[0].parse::<i64>(), pair[1].parse::<i64>()),
+            (Ok(a), Ok(b)) if b == a + 1
+        )
+    });
+    if first.len() == rows.len() && (is_text || consecutive) {
+        first.into_iter().map(String::from).collect()
+    } else {
+        (1..=rows.len()).map(|number| number.to_string()).collect()
     }
 }
 

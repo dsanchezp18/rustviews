@@ -42,3 +42,22 @@ fn least_squares_recovers_a_hand_computed_fit() {
     assert!((value("x,")[1] - 0.07_f64.sqrt()).abs() < 1e-12);
     assert!((value("r_squared")[0] - (1.0 - 0.7 / 18.75)).abs() < 1e-12);
 }
+
+#[test]
+fn smpl_limits_assignments_and_estimation() {
+    let folder = std::env::temp_dir().join("rustviews_smpl_test");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("d.csv"), "year,x\n2001,1\n2002,2\n2003,3\n2004,4\n").unwrap();
+    let folder = folder.display().to_string();
+
+    // the lag still reads the observation before the sample starts
+    let program = "wfopen d.csv\nsmpl 2002 2003\nseries lag = x(-1)\nsmpl @all";
+    let commands = expand(program, &folder).unwrap();
+    assert_eq!(
+        execute(&commands, &folder).unwrap(),
+        "year,x,lag\n2001,1,NA\n2002,2,1\n2003,3,2\n2004,4,NA\n"
+    );
+
+    let commands = expand("wfopen d.csv\nsmpl 2002 @last\nls x c year", &folder).unwrap();
+    assert!(execute(&commands, &folder).unwrap().contains("observations: 3"));
+}
