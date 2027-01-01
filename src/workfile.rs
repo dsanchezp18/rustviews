@@ -100,10 +100,30 @@ impl Workfile {
                 Ok(())
             }
             "smpl" => self.set_sample(rest),
+            "var" => self.vector_autoregression(rest),
             "stats" => self.describe(rest, false),
             "cor" => self.describe(rest, true),
             _ => Err("command not supported yet".into()),
         }
+    }
+
+    fn vector_autoregression(&mut self, specification: &str) -> Result<(), String> {
+        let (declared, terms) = specification.split_once(char::is_whitespace).ok_or("expected var name.ls start end series...")?;
+        let (name, method) = declared.split_once('.').ok_or("expected var name.ls")?;
+        let constant = match method.to_ascii_lowercase().as_str() {
+            "ls" => true,
+            "ls(noconst)" => false,
+            _ => return Err("command not supported yet: VAR method".into()),
+        };
+        if self.length == 0 { return Err("no data has been loaded".into()); }
+        let terms: Vec<&str> = terms.split_whitespace().collect();
+        let [start, end, names @ ..] = terms.as_slice() else { return Err("VAR needs lag bounds and series".into()); };
+        let start = start.parse::<usize>().map_err(|_| "VAR lag start must be an integer")?;
+        let end = end.parse::<usize>().map_err(|_| "VAR lag end must be an integer")?;
+        let names: Vec<String> = names.iter().map(|n| n.to_ascii_lowercase()).collect();
+        let columns: Vec<&Vec<f64>> = names.iter().map(|n| self.series.get(n).ok_or_else(|| format!("unknown VAR series: {n}"))).collect::<Result<_,_>>()?;
+        self.report.push_str(&crate::var_model::estimate(name, &names, &columns, &self.sample, start, end, constant)?);
+        Ok(())
     }
 
     fn unit_root(&mut self, name: &str, method: &str) -> Result<(), String> {
