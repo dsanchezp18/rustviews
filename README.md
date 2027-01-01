@@ -5,11 +5,14 @@ Prototype: a Rust interpreter for econometrics programs, aiming to run EViews `.
 ```
 cargo run -- expand examples/loops.prg
 cargo run -- run examples/series.prg
+cargo run -- run examples/synthetic.prg     # create an undated workfile without a CSV
 cargo run -- tidy examples/verbs.prg        # .prg to tidyverse R
 Rscript r/to_prg.R script.R                # tidyverse R to .prg
 cargo run -- ui examples   # interface at http://127.0.0.1:8731
 cargo test
 ```
+
+The native interpreter supports `wfcreate u N` for creating an undated workfile (up to 1,000,000 rows) and `@trend` for a zero-based observation index. Dated workfile creation, panel workfiles and base-date trend arguments are not yet supported.
 
 `macros/tidy.prg` holds subroutines in the style of dplyr verbs. Both translators cover a small subset and stop on anything else; neither has been tested with EViews.
 
