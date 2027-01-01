@@ -25,6 +25,8 @@ const UNSUPPORTED: [&str; 2] = ["while", "wend"];
 
 // stops a subroutine that calls itself
 const MAX_CALL_DEPTH: usize = 64;
+const MAX_LOOP_ITERATIONS: usize = 100_000;
+const MAX_EXPANSION_STEPS: usize = 1_000_000;
 
 /// `run_path` is the program's folder, which `@runpath` returns and `include`
 /// paths are relative to.
@@ -36,6 +38,7 @@ pub fn expand(source: &str, run_path: &str) -> Result<Vec<String>, String> {
         vars: Vars::from([("@runpath".to_string(), run_path.to_string())]),
         output: Vec::new(),
         depth: 0,
+        steps: 0,
     };
     program.run(&main)?;
     Ok(program.output)
@@ -46,6 +49,7 @@ struct Program {
     vars: Vars,
     output: Vec<String>,
     depth: usize,
+    steps: usize,
 }
 
 /// What the lines just run ask for next.
@@ -62,6 +66,10 @@ impl Program {
         let mut index = 0;
         while index < lines.len() {
             let line = &lines[index];
+            self.steps += 1;
+            if self.steps > MAX_EXPANSION_STEPS {
+                return Err(line.error("program expansion step limit exceeded"));
+            }
             let keyword = first_word(&line.text);
 
             if keyword == "for" {
@@ -71,6 +79,10 @@ impl Program {
                     .map_err(|e| line.error(e))?;
                 let (name, values) = loop_values(&header).map_err(|e| line.error(e))?;
                 for value in values {
+                    self.steps += 1;
+                    if self.steps > MAX_EXPANSION_STEPS {
+                        return Err(line.error("program expansion step limit exceeded"));
+                    }
                     self.vars.insert(name.clone(), value);
                     match self.run(&lines[index + 1..end])? {
                         Flow::Continue => {}
@@ -369,14 +381,20 @@ fn loop_values(header: &str) -> Result<(String, Vec<String>), String> {
     let start = arithmetic::evaluate(start)?;
     let stop = arithmetic::evaluate(stop)?;
     let step = arithmetic::evaluate(step)?;
+    if !start.is_finite() || !stop.is_finite() || !step.is_finite() {
+        return Err("for bounds and step must be finite".into());
+    }
     if step == 0.0 {
         return Err("for step cannot be zero".into());
     }
 
     let count = ((stop - start) / step + 1e-9).floor();
-    let values = (0..)
-        .take_while(|i| f64::from(*i) <= count)
-        .map(|i| (start + f64::from(i) * step).to_string())
+    if count >= MAX_LOOP_ITERATIONS as f64 {
+        return Err("for loop iteration limit exceeded".into());
+    }
+    let iterations = if count < 0.0 { 0 } else { count as usize + 1 };
+    let values = (0..iterations)
+        .map(|i| (start + i as f64 * step).to_string())
         .collect();
     Ok((name, values))
 }
