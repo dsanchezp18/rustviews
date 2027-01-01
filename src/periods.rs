@@ -54,6 +54,26 @@ pub fn range(frequency:&str,first:&str,last:&str)->Result<Vec<String>,String>{
     Ok((first..=last).map(|period|{let year=period/per_year;let index=period%per_year+1;match frequency.as_str(){"a"=>format!("{year:04}"),"q"=>format!("{year:04}q{index}"),_=>format!("{year:04}m{index}")}}).collect())
 }
 
+/// EViews date numbers are days since 0001-01-01, zero-based. Convert
+/// calendar-aligned period starts to consecutive annual/quarterly/monthly
+/// indices without compressing gaps.
+pub fn eviews_period(serial:f64,frequency:usize)->Result<f64,String>{
+    if !serial.is_finite()||serial.fract()!=0.0||!(0.0..=3652058.0).contains(&serial) {
+        return Err("invalid EViews date number".into());
+    }
+    if !matches!(frequency,1|4|12){return Err("unsupported EViews panel frequency".into());}
+    fn before_year(year:u32)->u32 {let y=year-1;365*y+y/4-y/100+y/400}
+    let day=serial as u32;
+    let (mut lo,mut hi)=(1,10000);
+    while lo+1<hi{let mid=(lo+hi)/2;if before_year(mid)<=day{lo=mid;}else{hi=mid;}}
+    let mut remaining=day-before_year(lo);
+    let mut month=1;
+    while remaining>=month_days(lo,month){remaining-=month_days(lo,month);month+=1;}
+    let stride=12/frequency;
+    if remaining!=0||(month as usize-1)%stride!=0{return Err("EViews panel DATEID is not aligned to a period start".into());}
+    Ok((lo as usize*frequency+(month as usize-1)/stride) as f64)
+}
+
 fn month_days(year: u32, month: u32) -> u32 {
     match month {
         2 if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) => 29,
@@ -65,7 +85,19 @@ fn month_days(year: u32, month: u32) -> u32 {
 
 #[cfg(test)]
 mod tests {
-    use super::days;
+    use super::{days,eviews_period};
+    #[test]
+    fn eviews_calendar_indices_preserve_gaps_and_leap_years(){
+        assert_eq!(eviews_period(711857.,4).unwrap(),7800.);
+        assert_eq!(eviews_period(711947.,4).unwrap(),7801.);
+        assert_eq!(eviews_period(712130.,4).unwrap(),7803.);
+        assert_eq!(eviews_period(730088.,12).unwrap(),1999.*12.+11.);
+        assert!(eviews_period(711858.,4).is_err());
+        assert!(eviews_period(711947.,1).is_err());
+        assert!(eviews_period(f64::NAN,4).is_err());
+        assert!(eviews_period(3652059.,4).is_err());
+    }
+
 
     #[test]
     fn period_end_dates_match_the_gregorian_calendar() {

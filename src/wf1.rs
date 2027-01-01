@@ -13,6 +13,7 @@ const MAX_CELLS: usize = 10_000_000;
 pub struct Imported {
     pub labels: Vec<String>,
     pub columns: Vec<(String, Vec<f64>)>,
+    pub panel: Option<(String,String,crate::arithmetic::PanelIndex)>,
 }
 fn bytes<const N: usize>(input: &[u8], offset: usize) -> Result<[u8; N], String> {
     input.get(offset..offset.checked_add(N).ok_or("WF1 offset overflow")?)
@@ -43,11 +44,11 @@ fn date_labels(freq: usize, start: usize, subperiod: usize, n: usize) -> Result<
         match freq {1=>format!("{year:04}"),4=>format!("{year:04}q{}",i%freq+1),_=>format!("{year:04}m{}",i%freq+1)}
     }).collect())
 }
-pub fn open(path: &Path, data_only: bool, page: Option<usize>, undated: bool) -> Result<Imported,String> {
+pub fn open(path: &Path, data_only: bool, page: Option<usize>, undated: bool, restore_panel:bool) -> Result<Imported,String> {
     let file=std::fs::File::open(path).map_err(|e|format!("cannot read WF1: {e}"))?;
     let mut b=Vec::new();
     file.take((MAX_BYTES+1) as u64).read_to_end(&mut b).map_err(|e|format!("cannot read WF1: {e}"))?;
-    parse_page(&b,data_only,page,undated)
+    parse_page_with_panel(&b,data_only,page,undated,restore_panel)
 }
 #[cfg(test)]
 fn parse(b: &[u8]) -> Result<Imported,String> {parse_with_options(b,false)}
@@ -78,7 +79,11 @@ fn page_offsets(b: &[u8]) -> Result<Vec<usize>,String> {
     }
     Ok(pages)
 }
+#[cfg(test)]
 fn parse_page(b: &[u8],data_only:bool,selection:Option<usize>,undated:bool) -> Result<Imported,String> {
+    parse_page_with_panel(b,data_only,selection,undated,false)
+}
+fn parse_page_with_panel(b: &[u8],data_only:bool,selection:Option<usize>,undated:bool,restore_panel:bool) -> Result<Imported,String> {
     if b.len()>MAX_BYTES {return Err("WF1 exceeds 128 MiB import limit".into());}
     if b.starts_with(b"EViews File V01") {
         return Err("newer EViews WF1 (V01) is not yet supported; export CSV or supply a legacy MicroTSP workfile".into());
@@ -106,7 +111,7 @@ fn parse_page(b: &[u8],data_only:bool,selection:Option<usize>,undated:bool) -> R
     let start=u32at(b,page+128)?;
     // Cottrell's corrected location for quarterly/monthly first period.
     let sub=if freq==1 {1} else {u16at(b,page+132)?};
-    let mut labels=if undated {(1..=n).map(|i|i.to_string()).collect()} else {date_labels(freq,start,sub,n)?};
+    let mut labels=if undated||restore_panel {(1..=n).map(|i|i.to_string()).collect()} else {date_labels(freq,start,sub,n)?};
     let base=offset(b,page+80)?.checked_add(26).ok_or("WF1 directory offset overflow")?;
     let end=base.checked_add(70*count).ok_or("WF1 directory overflow")?;
     if base<page+144 || end>page_end {return Err("invalid WF1 directory bounds".into());}
@@ -159,14 +164,27 @@ fn parse_page(b: &[u8],data_only:bool,selection:Option<usize>,undated:bool) -> R
     if columns.is_empty() {return Err("WF1 has no numeric series".into());}
     // EViews' generated CROSSID and DATEID identify a conventional panel.
     // Never pretend that repeated periods are one long time series.
+    let mut panel=None;
     if seen.contains("crossid") && seen.contains("dateid") {
         if !data_only {return Err("WF1 panel identifiers detected; use wfopen(dataonly,undated,page=N) to extract rows".into());}
         labels=(1..=n).map(|i|i.to_string()).collect();
-        eprintln!("WF1 panel identifiers detected; using row labels instead of synthetic consecutive dates");
+        if restore_panel {
+            if seen.contains("rv_period")||n.checked_mul(columns.len()+1).is_none_or(|v|v>MAX_CELLS){return Err("WF1 panel generated rv_period conflicts with an existing object or exceeds cell limit".into());}
+            let ids=&columns.iter().find(|(name,_)|name=="crossid").ok_or("WF1 panel CROSSID is not numeric")?.1;
+            let dates=&columns.iter().find(|(name,_)|name=="dateid").ok_or("WF1 panel DATEID is not numeric")?.1;
+            let times=dates.iter().map(|&d|crate::periods::eviews_period(d,freq)).collect::<Result<Vec<_>,_>>()?;
+            let index=crate::arithmetic::PanelIndex::new(ids,&times)?;
+            columns.push(("rv_period".into(),times));
+            panel=Some(("crossid".into(),"rv_period".into(),index));
+            eprintln!("WF1 numeric panel restored from CROSSID and DATEID; rv_period contains integer period indices");
+        } else {eprintln!("WF1 panel identifiers detected; using row labels instead of synthetic consecutive dates");}
+
     }
-    if data_only {eprintln!("WF1 data-only import: saved sample and panel structure are not restored; date labels may not describe panel observations; use undated to extract row labels");}
+    if restore_panel&&panel.is_none(){return Err("WF1 panel restoration requires numeric CROSSID and DATEID".into());}
+    if data_only&&!restore_panel {eprintln!("WF1 data-only import: saved sample and panel structure are not restored; date labels may not describe panel observations; use undated to extract row labels");}
     if !skipped.is_empty(){eprintln!("WF1 non-series objects not imported: {}",skipped.join(", "));}
-    Ok(Imported{labels,columns})
+    if restore_panel{eprintln!("WF1 saved sample and other object metadata are not restored");}
+    Ok(Imported{labels,columns,panel})
 }
 
 #[cfg(test)]
@@ -202,6 +220,24 @@ mod tests {
             }
         }
         b
+    }
+    #[test]
+    fn restores_panel_from_numeric_ids_and_calendar_dates(){
+        let mut b=fixture(4,1950,1);
+        b[192..224].fill(0);b[192..199].copy_from_slice(b"CROSSID");
+        b[262..294].fill(0);b[262..268].copy_from_slice(b"DATEID");
+        let ids=[1.0_f64,1.,1.,2.];let dates=[711857.0_f64,711947.,712130.,711857.];
+        for (i,v) in ids.into_iter().enumerate(){b[332+i*8..340+i*8].copy_from_slice(&v.to_le_bytes());}
+        for (i,v) in dates.into_iter().enumerate(){b[386+i*8..394+i*8].copy_from_slice(&v.to_le_bytes());}
+        let f=parse_page_with_panel(&b,true,None,false,true).unwrap();
+        let (id,time,index)=f.panel.unwrap();assert_eq!((id.as_str(),time.as_str()),("crossid","rv_period"));
+        let series=f.columns.into_iter().collect();
+        let lags=crate::arithmetic::evaluate_series("rv_period(-1)",&series,4,Some(&index)).unwrap();
+        assert!(lags[0].is_nan()&&lags[2].is_nan()&&lags[3].is_nan());
+        assert_eq!(lags[1],7800.);
+        // Duplicate unit-period key must fail before any workspace is changed.
+        b[386+8..394+8].copy_from_slice(&711857.0_f64.to_le_bytes());
+        assert!(parse_page_with_panel(&b,true,None,false,true).is_err());
     }
     #[test]
     fn decodes_numeric_series_and_missing_values(){

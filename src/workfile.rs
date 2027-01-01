@@ -125,11 +125,13 @@ impl Workfile {
                 let mut page=None;
                 let mut data_only=false;
                 let mut undated=false;
+                let mut restore_panel=false;
                 if let Some(options)=kw.strip_prefix("wfopen(") {
                     let options=options.strip_suffix(')').ok_or("invalid wfopen options")?;
                     for option in options.split(',') {
                         if option=="dataonly"&&!data_only {data_only=true;}
                         else if option=="undated"&&!undated {undated=true;}
+                        else if option=="panel"&&!restore_panel {restore_panel=true;}
                         else if let Some(value)=option.strip_prefix("page=") {
                             if page.is_some()||value.is_empty(){return Err("invalid workfile page selection".into());}
                             page=Some(value);
@@ -139,17 +141,18 @@ impl Workfile {
                 let file = rest.trim_matches('"');
                 let path = Path::new(folder).join(file.replace('\\', "/"));
                 let lower=file.to_ascii_lowercase();
+                if restore_panel&&(!data_only||undated||!lower.ends_with(".wf1")){return Err("panel requires WF1 dataonly import without undated".into());}
                 if undated && !(data_only&&lower.ends_with(".wf1")){return Err("undated requires WF1 dataonly import".into());}
                 if data_only&&!lower.ends_with(".wf1"){return Err("dataonly currently requires WF1".into());}
                 if page.is_some()&&!lower.ends_with(".wf1")&&!lower.ends_with(".wf2"){return Err("page selection requires WF1 or WF2".into());}
                 let imported=if lower.ends_with(".wf1"){
                     let index=page.map(|v|v.parse::<usize>().ok().filter(|n|*n>0).ok_or("WF1 page must be a positive integer")).transpose()?;
-                    Some(crate::wf1::open(&path,data_only,index,undated)?)
+                    Some(crate::wf1::open(&path,data_only,index,undated,restore_panel)?)
                 } else if lower.ends_with(".wf2"){Some(crate::wf2::open(&path,page)?)}
                     else{None};
                 if let Some(imported)=imported{
                     let length=imported.labels.len();
-                    *self=Workfile{length,labels:imported.labels,sample:vec![true;length],report:std::mem::take(&mut self.report),..Workfile::default()};
+                    *self=Workfile{length,labels:imported.labels,sample:vec![true;length],panel:imported.panel,report:std::mem::take(&mut self.report),..Workfile::default()};
                     for (name,values) in imported.columns{self.set(&name,values);}
                     return Ok(());
                 }

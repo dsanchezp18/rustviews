@@ -1,5 +1,6 @@
 """Optional checks of physical pages in EViews' official Workfiles.zip."""
 import csv
+import datetime as dt
 import hashlib
 from pathlib import Path
 import subprocess
@@ -45,6 +46,31 @@ def main():
                 result = subprocess.run([str(exe), "run", str(script)], capture_output=True)
                 assert result.returncode != 0 and b"pages" in result.stderr
             print(f"{name}: {len(pages)} pages verified")
+        # Official synthetic balanced panel: 100 units, 252 quarterly rows.
+        source = root / "Results_a.wf1"
+        script.write_text(
+            f'wfopen(dataonly,panel,page=3) "{source.as_posix()}"\n'
+            'series lag_period=rv_period(-1)\n'
+            'series lead_period=rv_period(1)\n'
+            'series perioddiff=d(rv_period)\n'
+            f'wfsave(type=csv) "{out.as_posix()}"\n'
+        )
+        subprocess.run([str(exe), "run", str(script)], check=True, capture_output=True)
+        with out.open(newline="") as handle:
+            rows = list(csv.DictReader(handle))
+        assert len(rows) == 25200
+        for i, row in enumerate(rows):
+            unit, quarter = divmod(i, 252)
+            start = dt.date.fromordinal(int(row["dateid"]) + 1)
+            expected = start.year * 4 + (start.month - 1) // 3
+            assert start.day == 1 and start.month in (1, 4, 7, 10)
+            assert int(row["crossid"]) == unit + 1
+            assert int(row["rv_period"]) == 7800 + quarter == expected
+            assert row["lag_period"] == ("NA" if quarter == 0 else str(expected - 1))
+            assert row["lead_period"] == ("NA" if quarter == 251 else str(expected + 1))
+            assert row["perioddiff"] == ("NA" if quarter == 0 else "1")
+        print("Official panel: 25,200 rows and 75,600 lag/lead/difference checks")
+
 
 
 if __name__ == "__main__":
