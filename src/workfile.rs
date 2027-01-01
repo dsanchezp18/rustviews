@@ -16,6 +16,7 @@ struct Workfile {
     labels: Vec<String>,
     sample: Vec<bool>,
     report: String,
+    var_models: std::collections::HashMap<String, crate::var_model::Model>,
 }
 
 /// Execute expanded commands and return the equation results, then every series
@@ -37,6 +38,13 @@ impl Workfile {
         let rest = rest.trim();
         let lower = keyword.to_ascii_lowercase();
 
+        if let Some((name, method @ ("forecast" | "irf"))) = lower.split_once('.') {
+            let horizon = rest.parse::<usize>().ok().filter(|n|(1..=100).contains(n)).ok_or("forecast/IRF horizon must be an integer from 1 to 100")?;
+            let model = self.var_models.get(name).ok_or_else(||format!("unknown VAR model: {name}"))?;
+            let report = if method == "forecast" { model.forecast(name, horizon)? } else { model.irf(name,horizon)? };
+            self.report.push_str(&report);
+            return Ok(());
+        }
         // `eq.ls y c x`, where eq names the equation
         if let Some((name, "ls")) = lower.split_once('.') {
             return self.least_squares(name, rest);
@@ -122,7 +130,9 @@ impl Workfile {
         let end = end.parse::<usize>().map_err(|_| "VAR lag end must be an integer")?;
         let names: Vec<String> = names.iter().map(|n| n.to_ascii_lowercase()).collect();
         let columns: Vec<&Vec<f64>> = names.iter().map(|n| self.series.get(n).ok_or_else(|| format!("unknown VAR series: {n}"))).collect::<Result<_,_>>()?;
-        self.report.push_str(&crate::var_model::estimate(name, &names, &columns, &self.sample, start, end, constant)?);
+        let (report, model) = crate::var_model::estimate(name, &names, &columns, &self.sample, start, end, constant)?;
+        self.report.push_str(&report);
+        self.var_models.insert(name.to_ascii_lowercase(), model);
         Ok(())
     }
 
