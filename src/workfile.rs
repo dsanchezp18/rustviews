@@ -110,8 +110,12 @@ impl Workfile {
         if self.length == 0 { return Err("no data has been loaded".into()); }
         let name = name.trim().to_ascii_lowercase();
         let values = self.series.get(&name).ok_or_else(|| format!("unknown series: {name}"))?;
-        let options = crate::unitroot::AdfOptions::parse(method)?;
-        let report = crate::unitroot::adf(&name, values, &self.sample, options)?;
+        let report = if method.strip_prefix("uroot(").is_some_and(|s|s.split([',',')']).any(|o|o=="kpss")) {
+            crate::unitroot::kpss(&name,values,&self.sample,method)?
+        } else {
+            let options = crate::unitroot::AdfOptions::parse(method)?;
+            crate::unitroot::adf(&name, values, &self.sample, options)?
+        };
         self.report.push_str(&report);
         Ok(())
     }
