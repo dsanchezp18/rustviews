@@ -9,6 +9,7 @@ mod periods;
 mod regression;
 mod server;
 mod source;
+mod statistics;
 mod strings;
 mod tidy;
 mod workfile;
