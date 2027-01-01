@@ -24,3 +24,19 @@ fn what_cannot_be_translated_stops() {
     assert!(r(&["series a = @obs(x)"]).is_err());
     assert!(r(&["smpl 2001 2002"]).is_err());
 }
+
+#[test]
+fn sampled_mutation_checks_imported_columns_at_runtime() {
+    let script = r(&["wfopen data.csv", "smpl @all if x", "series x = 42", "series new = x^2^3", "ls new c x", "smpl @all"]).unwrap();
+    assert!(script.contains("is.finite(.value) & .value != 0"));
+    assert!(script.contains("if (\"x\" %in% names(.env$data)) as.numeric(.data[[\"x\"]]) else NA_real_"));
+    assert!(script.contains("(x^2)^3"));
+    assert!(script.contains("subset = .rustviews_sample"));
+    assert!(script.contains("select(-.rustviews_sample)"));
+}
+
+#[test]
+fn invalid_models_and_names_are_rejected() {
+    assert!(r(&["ls y"]).is_err());
+    assert!(r(&["series bad name = 2"]).is_err());
+}

@@ -2,6 +2,17 @@ use std::{env, fs, process::ExitCode};
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
+    if matches!(args.as_slice(), [arg] if arg == "--help" || arg == "-h") {
+        println!("RustViews {}\nUsage: rustviews expand|run|tidy <program.prg>\n       rustviews ui [folder]\n       rustviews --licenses",env!("CARGO_PKG_VERSION"));
+        return ExitCode::SUCCESS;
+    }
+    if matches!(args.as_slice(), [arg] if arg == "--version" || arg == "-V") {
+        println!("rustviews {}",env!("CARGO_PKG_VERSION"));return ExitCode::SUCCESS;
+    }
+    if matches!(args.as_slice(), [arg] if arg == "--licenses") {
+        print!("{}", include_str!("../THIRD_PARTY_STATS.md"));
+        return ExitCode::SUCCESS;
+    }
     if args.first().is_some_and(|command| command == "ui") {
         return ui(args.get(1).map_or(".", String::as_str));
     }

@@ -1,0 +1,48 @@
+name: Rust build and smoke tests
+on:
+  push:
+    branches: [main, "integration/**"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install stable Rust
+        run: rustup toolchain install stable --profile minimal
+      - name: Test
+        run: cargo +stable test --locked --all-targets
+      - name: Release build
+        run: cargo +stable build --locked --release
+      - name: Smoke-test example programs
+        shell: bash
+        run: |
+          cargo +stable run --locked --release -- expand examples/loops.prg > expanded.txt
+          grep -F 'equation eq_gdp1.ls' expanded.txt
+          cargo +stable run --locked --release -- run examples/series.prg > results.txt
+          grep -F 'observations: 3' results.txt
+          cargo +stable run --locked --release -- tidy examples/verbs.prg > translated.R
+          grep -F 'lm(' translated.R
+          cargo +stable run --locked --release -- run examples/econometrics.prg > econometrics.txt
+          grep -F 'residual-bootstrap percentile intervals' econometrics.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rustviews-${{ matrix.os }}
+          path: |
+            target/release/rustviews
+            target/release/rustviews.exe
+            LICENSE
+            THIRD_PARTY_STATS.md
+            README.md
+            examples/
+          if-no-files-found: error
