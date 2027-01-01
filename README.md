@@ -125,3 +125,15 @@ These commands are a subset of EViews-style semantics; unsupported objects and o
 ### WF1 projects with fitted models
 
 `wfopen(dataonly) project.wf1` is a data-extraction operation: the original file is untouched and skipped objects are reported, not restored. Validated against [EviewsR EXEC_COMMANDS.wf1](https://github.com/sagirumati/EviewsR/blob/master/inst/examples/EXEC_COMMANDS.wf1), a real 276-observation monthly file containing an equation, table and two graphs. The X, Y and saved RESID series load; re-estimated OLS residuals match the saved residuals to floating-point precision. The four non-series objects are explicitly skipped.
+
+### Additional independently checked WF1 datasets
+
+The directory reader recognizes the NUL-terminated MicroTSP signature and object names; some genuine files contain nonzero metadata in the unused bytes after these terminators. Numeric storage mode, object identity, payload size and pointer bounds remain validated. Tested using these public workfiles (not redistributed):
+
+| Local fixture name | Source | Result |
+|---|---|---|
+| `rba-nairu.wf1` | [RBA replication project workfile](https://github.com/RBA-ER-Replication/NAIRU_under_anchored_expectations_2025/blob/main/ReplicationCode/NAIRU_model_Output.wf1) | 244 quarterly observations, 1,464 source cells exactly matched including 10 NA values, against [input CSV](https://github.com/RBA-ER-Replication/NAIRU_under_anchored_expectations_2025/blob/main/Data/NAIRU_data.csv) (save as `rba-nairu-reference.csv`); input has 254 rows, only overlapping periods compared. |
+| `green-innovation.wf1` | [Fractional-frequency Fourier replication project](https://github.com/nonlinear-lab/Fractional-Frequency-Fourier-Part1-EViews/tree/EViews-codes), workfile `green_innovation(1).wf1` | 26 annual observations, five source series (130 cells) matched [input XLSX](https://github.com/nonlinear-lab/Fractional-Frequency-Fourier-Part1-EViews/blob/EViews-codes/0.%20data%20green%20innovation%20and%20uncertainty.xlsx) (save as `green-innovation-reference.xlsx`) to floating-point precision. |
+| `coffee.wf1`, `drkdr.wf1` | [Voteview assignment ninth](https://new.legacy.voteview.com/POLS6482_9_2001.htm) | 53 and 336 observations respectively imported; expected labels and series checked, no external numerical reference compared. |
+
+Re-run the tests after downloading the files into a single folder with the indicated names: `python tests/reference/check_wf1_public_examples.py target/release/rustviews /path/to/fixtures`. On Windows use the `.exe` binary. Requires only the Python standard library. These are still traditional WF1 files rather than compressed V01 or WF2, and do not establish compatibility with those variants.
