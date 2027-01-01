@@ -1,6 +1,6 @@
 //! The data side of a program: CSV files, series and equations.
 
-use std::{fs, path::Path};
+use std::{collections::HashSet, fs, path::Path};
 
 use crate::{
     arithmetic::{self, Series},
@@ -16,6 +16,7 @@ struct Workfile {
     labels: Vec<String>,
     sample: Vec<bool>,
     report: String,
+    var_models: std::collections::HashMap<String, crate::var_model::Model>,
 }
 
 /// Execute expanded commands and return the equation results, then every series
@@ -37,24 +38,71 @@ impl Workfile {
         let rest = rest.trim();
         let lower = keyword.to_ascii_lowercase();
 
+        if lower == "tsls" { return self.two_stage_least_squares("untitled", rest); }
+        if let Some((name, "tsls")) = lower.split_once('.') { return self.two_stage_least_squares(name, rest); }
+        // Options have no embedded whitespace in this subset.
+        if lower.starts_with("ls(") {
+            return self.least_squares_cov("", rest, regression::Covariance::parse(&lower)?);
+        }
+        if let Some((name, method)) = lower.split_once('.') {
+            if method.starts_with("ls(") {
+                return self.least_squares_cov(name, rest, regression::Covariance::parse(method)?);
+            }
+        }
+        if let Some((name, method @ ("forecast" | "irf"))) = lower.split_once('.') {
+            let horizon = rest.parse::<usize>().ok().filter(|n|(1..=100).contains(n)).ok_or("forecast/IRF horizon must be an integer from 1 to 100")?;
+            let model = self.var_models.get(name).ok_or_else(||format!("unknown VAR model: {name}"))?;
+            let report = if method == "forecast" { model.forecast(name, horizon)? } else { model.irf(name,horizon)? };
+            self.report.push_str(&report);
+            return Ok(());
+        }
         // `eq.ls y c x`, where eq names the equation
         if let Some((name, "ls")) = lower.split_once('.') {
             return self.least_squares(name, rest);
         }
+        if let Some((name, "stats")) = lower.split_once('.') {
+            if !rest.is_empty() { return Err("series.stats takes no arguments".into()); }
+            return self.describe(name, false);
+        }
+        if let Some((name, method)) = lower.split_once('.') {
+            if method.starts_with("uroot(") {
+                if !rest.is_empty() { return Err("series.uroot takes no trailing arguments".into()); }
+                return self.unit_root(name, method);
+            }
+        }
+        if lower.starts_with("uroot(") { return self.unit_root(rest, &lower); }
         match lower.as_str() {
             "ls" => self.least_squares("", rest),
             "equation" => match rest.split_once(char::is_whitespace) {
                 Some((declared, terms)) => {
                     let (name, method) = declared.split_once('.').unwrap_or((declared, ""));
-                    if !method.eq_ignore_ascii_case("ls") {
-                        return Err("only least squares is supported".into());
-                    }
-                    self.least_squares(name, terms)
+                    if method.eq_ignore_ascii_case("tsls") { self.two_stage_least_squares(name, terms) }
+                    else { self.least_squares_cov(name, terms, regression::Covariance::parse(&method.to_ascii_lowercase())?) }
                 }
                 // a declaration without an estimate has nothing to do yet
                 None if !rest.contains('.') => Ok(()),
                 None => Err("equation needs a dependent variable".into()),
             },
+            "wfcreate" => {
+                // Minimal undated, non-panel workfile: wfcreate u N.
+                let words: Vec<&str> = rest.split_whitespace().collect();
+                let [frequency, count] = words.as_slice() else {
+                    return Err("expected wfcreate u <number of observations>".into());
+                };
+                if !frequency.eq_ignore_ascii_case("u") {
+                    return Err("only undated workfile creation (wfcreate u N) is supported".into());
+                }
+                let length: usize = count.parse().ok().filter(|n| (1..=1_000_000).contains(n))
+                    .ok_or("workfile size must be an integer from 1 to 1000000")?;
+                *self = Workfile {
+                    length,
+                    labels: (1..=length).map(|n| n.to_string()).collect(),
+                    sample: vec![true; length],
+                    report: std::mem::take(&mut self.report),
+                    ..Workfile::default()
+                };
+                Ok(())
+            }
             "wfopen" | "import" => {
                 let file = rest.trim_matches('"');
                 if !file.to_ascii_lowercase().ends_with(".csv") {
@@ -89,8 +137,78 @@ impl Workfile {
                 Ok(())
             }
             "smpl" => self.set_sample(rest),
+            "var" => self.vector_autoregression(rest),
+            "arima" => self.arima(rest),
+            "stats" => self.describe(rest, false),
+            "cor" => self.describe(rest, true),
             _ => Err("command not supported yet".into()),
         }
+    }
+
+    fn arima(&mut self, specification:&str)->Result<(),String>{
+        if self.length==0{return Err("no data has been loaded".into());}
+        let words:Vec<&str>=specification.split_whitespace().collect();
+        let [name,p,d,q,options @ ..]=words.as_slice() else {return Err("expected arima SERIES p d q [constant|noconst] [forecast=N]".into());};
+        let parse=|v:&str|v.parse::<usize>().map_err(|_|"ARIMA orders must be nonnegative integers".to_string());
+        let (p,d,q)=(parse(p)?,parse(d)?,parse(q)?);
+        let mut constant=d==0;let mut forecast=0;let mut specified=false;
+        for option in options {match option.to_ascii_lowercase().as_str(){"constant" if !specified=>{constant=true;specified=true;},"noconst" if !specified=>{constant=false;specified=true;},v if v.starts_with("forecast=")&&forecast==0=>{forecast=parse(&v[9..])?;if !(1..=100).contains(&forecast){return Err("forecast horizon must be 1 to 100".into());}},_=>return Err(format!("unsupported ARIMA option: {option}"))}}
+        let name=name.to_ascii_lowercase();let series=self.series.get(&name).ok_or_else(||format!("unknown series: {name}"))?;
+        let rows:Vec<usize>=(0..self.length).filter(|&i|self.sample[i]&&series[i].is_finite()).collect();if rows.windows(2).any(|w|w[1]!=w[0]+1){return Err("ARIMA requires contiguous complete observations".into());}
+        let values:Vec<f64>=rows.iter().map(|&i|series[i]).collect();
+        self.report.push_str(&crate::arima::estimate(&name,&values,p,d,q,constant,forecast)?);Ok(())
+    }
+
+    fn vector_autoregression(&mut self, specification: &str) -> Result<(), String> {
+        let (declared, terms) = specification.split_once(char::is_whitespace).ok_or("expected var name.ls start end series...")?;
+        let (name, method) = declared.split_once('.').ok_or("expected var name.ls")?;
+        let constant = match method.to_ascii_lowercase().as_str() {
+            "ls" => true,
+            "ls(noconst)" => false,
+            _ => return Err("command not supported yet: VAR method".into()),
+        };
+        if self.length == 0 { return Err("no data has been loaded".into()); }
+        let terms: Vec<&str> = terms.split_whitespace().collect();
+        let [start, end, names @ ..] = terms.as_slice() else { return Err("VAR needs lag bounds and series".into()); };
+        let start = start.parse::<usize>().map_err(|_| "VAR lag start must be an integer")?;
+        let end = end.parse::<usize>().map_err(|_| "VAR lag end must be an integer")?;
+        let names: Vec<String> = names.iter().map(|n| n.to_ascii_lowercase()).collect();
+        let columns: Vec<&Vec<f64>> = names.iter().map(|n| self.series.get(n).ok_or_else(|| format!("unknown VAR series: {n}"))).collect::<Result<_,_>>()?;
+        let (report, model) = crate::var_model::estimate(name, &names, &columns, &self.sample, start, end, constant)?;
+        self.report.push_str(&report);
+        self.var_models.insert(name.to_ascii_lowercase(), model);
+        Ok(())
+    }
+
+    fn unit_root(&mut self, name: &str, method: &str) -> Result<(), String> {
+        if self.length == 0 { return Err("no data has been loaded".into()); }
+        let name = name.trim().to_ascii_lowercase();
+        let values = self.series.get(&name).ok_or_else(|| format!("unknown series: {name}"))?;
+        let report = if method.strip_prefix("uroot(").is_some_and(|s|s.split([',',')']).any(|o|o=="kpss")) {
+            crate::unitroot::kpss(&name,values,&self.sample,method)?
+        } else {
+            let options = crate::unitroot::AdfOptions::parse(method)?;
+            crate::unitroot::adf(&name, values, &self.sample, options)?
+        };
+        self.report.push_str(&report);
+        Ok(())
+    }
+
+    fn describe(&mut self, specification: &str, correlation: bool) -> Result<(), String> {
+        if self.length == 0 { return Err("no data has been loaded".into()); }
+        let names: Vec<String> = specification.split_whitespace().map(str::to_ascii_lowercase).collect();
+        if names.is_empty() { return Err("specify at least one series".into()); }
+        if names.iter().any(|name| !name.chars().all(|c| c.is_alphanumeric() || c == '_')) {
+            return Err("only named series are supported".into());
+        }
+        let columns: Vec<&Vec<f64>> = names.iter().map(|name| self.series.get(name)
+            .ok_or_else(|| format!("unknown series: {name}"))).collect::<Result<_, _>>()?;
+        let rows: Vec<usize> = (0..self.length).filter(|&t| self.sample[t] && columns.iter().all(|c| c[t].is_finite())).collect();
+        if rows.is_empty() { return Err("no complete observations".into()); }
+        let complete: Vec<Vec<f64>> = columns.iter().map(|c| rows.iter().map(|&t| c[t]).collect()).collect();
+        let report = if correlation { crate::statistics::correlation(&names, &complete) } else { crate::statistics::describe(&names, &complete) };
+        self.report.push_str(&report);
+        Ok(())
     }
 
     /// `smpl @all`, one or more `start end` pairs such as `2001q1 @last`, and an
@@ -180,8 +298,40 @@ impl Workfile {
         Ok(())
     }
 
+    fn two_stage_least_squares(&mut self, name: &str, specification: &str) -> Result<(),String> {
+        if self.length == 0 {return Err("no data has been loaded".into());}
+        let words:Vec<&str>=specification.split_whitespace().collect();
+        let at=words.iter().position(|w|*w=="@").ok_or("tsls requires @ followed by instruments")?;
+        let terms:Vec<String>=words[..at].iter().map(|w|w.to_ascii_lowercase()).collect();
+        let [dependent,regressors @ ..]=terms.as_slice() else {return Err("tsls needs dependent and regressors".into());};
+        if regressors.is_empty() {return Err("tsls needs regressors".into());}
+        let mut instruments:Vec<String>=words[at+1..].iter().map(|w|w.to_ascii_lowercase()).collect();
+        if instruments.is_empty(){return Err("tsls needs instruments".into());}
+        if !instruments.iter().any(|x|x=="c"){instruments.insert(0,"c".into());}
+        let column=|term:&str, constant:bool| -> Result<Vec<f64>,String> {
+            if constant && term=="c" {Ok(vec![1.0;self.length])}
+            else {arithmetic::evaluate_series(term,&self.series,self.length)}
+        };
+        let y=column(dependent,false)?;
+        let x:Vec<Vec<f64>>=regressors.iter().map(|r|column(r,true)).collect::<Result<_,_>>()?;
+        let z:Vec<Vec<f64>>=instruments.iter().map(|r|column(r,true)).collect::<Result<_,_>>()?;
+        let rows:Vec<usize>=(0..self.length).filter(|&t|self.sample[t]&&y[t].is_finite()&&x.iter().chain(&z).all(|c|c[t].is_finite())).collect();
+        let select=|v:&Vec<f64>|rows.iter().map(|&t|v[t]).collect::<Vec<_>>();
+        let y=select(&y);let x:Vec<Vec<f64>>=x.iter().map(select).collect();let z:Vec<Vec<f64>>=z.iter().map(select).collect();
+        let fit=crate::instrumental::fit(&y,&x,&z)?;
+        let mut report=format!("equation {name}: {dependent} by two-stage least squares\nobservations: {}\nvariable,coefficient,std_error,t_statistic\n",y.len());
+        for ((term,b),se) in regressors.iter().zip(&fit.coefficients).zip(&fit.std_errors){report.push_str(&format!("{term},{b},{se},{}\n",b/se));}
+        report.push_str(&format!("r_squared,{}\nse_of_regression,{}\n\n",fit.r_squared,fit.se_regression));
+        self.report.push_str(&report);
+        Ok(())
+    }
+
     /// `ls y c x x(-1)`: rows with any missing value are left out.
     fn least_squares(&mut self, name: &str, specification: &str) -> Result<(), String> {
+        self.least_squares_cov(name, specification, regression::Covariance::Ordinary)
+    }
+
+    fn least_squares_cov(&mut self, name: &str, specification: &str, covariance: regression::Covariance) -> Result<(), String> {
         if self.length == 0 {
             return Err("no data has been loaded".into());
         }
@@ -207,17 +357,21 @@ impl Workfile {
         let complete: Vec<usize> = (0..self.length)
             .filter(|&t| self.sample[t] && columns.iter().all(|column| column[t].is_finite()))
             .collect();
+        // HAC lag weights refer to consecutive rows, not compressed gaps.
+        if matches!(covariance, regression::Covariance::Hac { .. }) && complete.windows(2).any(|w| w[1] != w[0]+1) {
+            return Err("HAC requires a contiguous complete-case sample".into());
+        }
         for column in &mut columns {
             *column = complete.iter().map(|&t| column[t]).collect();
         }
         let y = columns.remove(0);
-        let fit = regression::fit(&y, &columns)?;
+        let fit = if matches!(covariance, regression::Covariance::Ordinary) { regression::fit(&y, &columns)? } else { regression::fit_with_covariance(&y, &columns, covariance)? };
 
         let name = if name.is_empty() { "untitled" } else { name };
         self.report.push_str(&format!(
-            "equation {name}: {dependent} by least squares\nobservations: {}\n\
+            "equation {name}: {dependent} by least squares{}\nobservations: {}\n\
              variable,coefficient,std_error,t_statistic\n",
-            y.len()
+            covariance.label(), y.len()
         ));
         for ((term, b), se) in regressors.iter().zip(&fit.coefficients).zip(&fit.std_errors) {
             self.report.push_str(&format!("{term},{b},{se},{}\n", b / se));
@@ -249,8 +403,21 @@ impl Workfile {
             .lines()
             .filter(|line| !line.trim().is_empty())
             .map(fields);
-        let header = rows.next().ok_or("empty CSV file")?;
-        let rows: Vec<Vec<String>> = rows.collect();
+        let header = rows.next().ok_or("empty CSV file")??;
+        let mut names = HashSet::new();
+        for name in &header {
+            let name = name.trim().to_ascii_lowercase();
+            if name.is_empty() {
+                return Err("empty CSV column name".into());
+            }
+            if !names.insert(name.clone()) {
+                return Err(format!("duplicate CSV column: {name}"));
+            }
+        }
+        let rows: Vec<Vec<String>> = rows.collect::<Result<_, _>>()?;
+        if rows.is_empty() {
+            return Err("CSV contains no observations".into());
+        }
         if rows.iter().any(|row| row.len() != header.len()) {
             return Err("CSV rows have different numbers of fields".into());
         }
@@ -267,12 +434,20 @@ impl Workfile {
             let values: Option<Vec<f64>> = rows
                 .iter()
                 .map(|row| match row[column].trim() {
-                    "" | "NA" => Some(f64::NAN),
+                    cell if cell.is_empty() || cell.eq_ignore_ascii_case("NA") => Some(f64::NAN),
                     cell => cell.parse().ok(),
                 })
                 .collect();
             match values {
-                Some(values) => self.set(name.trim(), values),
+                Some(values) => {
+                    let name = name.trim();
+                    if !name.chars().next().is_some_and(|c| c.is_alphabetic() || c == '_')
+                        || !name.chars().all(|c| c.is_alphanumeric() || c == '_')
+                    {
+                        return Err(format!("unsupported numeric CSV column name: {name}"));
+                    }
+                    self.set(name, values);
+                }
                 None => eprintln!("column {name} is not numeric and was not loaded"),
             }
         }
@@ -306,7 +481,7 @@ fn labels(rows: &[Vec<String>]) -> Vec<String> {
     let consecutive = first.windows(2).all(|pair| {
         matches!(
             (pair[0].parse::<i64>(), pair[1].parse::<i64>()),
-            (Ok(a), Ok(b)) if b == a + 1
+            (Ok(a), Ok(b)) if a.checked_add(1) == Some(b)
         )
     });
     if first.len() == rows.len() && (is_text || consecutive) {
@@ -317,9 +492,9 @@ fn labels(rows: &[Vec<String>]) -> Vec<String> {
 }
 
 /// Split one CSV line; quoted fields may contain commas and doubled quotes.
-fn fields(line: &str) -> Vec<String> {
+fn fields(line: &str) -> Result<Vec<String>, String> {
     let mut fields = vec![String::new()];
-    let mut quoted = false;
+    let (mut quoted, mut closed) = (false, false);
     let mut characters = line.chars().peekable();
     while let Some(character) = characters.next() {
         match character {
@@ -327,10 +502,26 @@ fn fields(line: &str) -> Vec<String> {
                 characters.next();
                 fields.last_mut().unwrap().push('"');
             }
-            '"' => quoted = !quoted,
-            ',' if !quoted => fields.push(String::new()),
+            '"' if quoted => {
+                quoted = false;
+                closed = true;
+            }
+            '"' if !closed && fields.last().unwrap().trim().is_empty() => {
+                fields.last_mut().unwrap().clear();
+                quoted = true;
+            }
+            '"' => return Err("unexpected quote in CSV field".into()),
+            ',' if !quoted => {
+                fields.push(String::new());
+                closed = false;
+            }
+            c if closed && c.is_whitespace() => {},
+            _ if closed => return Err("unexpected text after quoted CSV field".into()),
             c => fields.last_mut().unwrap().push(c),
         }
     }
-    fields
+    if quoted {
+        return Err("unclosed quoted CSV field (multiline fields are not supported)".into());
+    }
+    Ok(fields)
 }

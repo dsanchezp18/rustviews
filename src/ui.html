@@ -113,7 +113,12 @@ function equation(lines) {
 function show(output) {
   const blocks = output.split("\n\n");
   const series = blocks.pop().trim();
-  results.replaceChildren(...blocks.map(block => equation(block.split("\n"))));
+  results.replaceChildren(...blocks.map(block => {
+    const lines = block.split("\n");
+    if (lines[0].startsWith("equation ")) return equation(lines);
+    const [header, ...rows] = lines.slice(2).map(line => line.split(","));
+    return card(lines[0], element("p", lines[1], "note"), table(header, rows));
+  }));
   if (series) {
     const [header, ...rows] = series.split("\n").map(line => line.split(","));
     const note = element("p", `${rows.length} observaciones${rows.length > 200 ? ", se muestran las primeras 200" : ""}.`, "note");

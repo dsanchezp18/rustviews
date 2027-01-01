@@ -20,7 +20,6 @@ pub fn translate(commands: &[String]) -> Result<String, String> {
 #[derive(Default)]
 struct Script {
     code: String,
-    series: Vec<String>,
     sampled: bool,
     equations: usize,
 }
@@ -41,23 +40,31 @@ impl Script {
                     return Err("only CSV files without options are supported".into());
                 }
                 self.code.push_str(&format!(
-                    "\ndata <- read_csv(\"{file}\", show_col_types = FALSE) |>\n  rename_with(tolower)\n"
+                    "\ndata <- read_csv(\"{file}\", show_col_types = FALSE) |>\n  rename_with(tolower)\nif (\".rustviews_sample\" %in% names(data)) stop(\"reserved RustViews column\")\n"
                 ));
-                (self.series, self.sampled) = (Vec::new(), false);
+                self.sampled = false;
                 Ok(())
             }
             "series" | "genr" => {
                 let (name, expression) = rest.split_once('=').ok_or("series without a value")?;
                 let name = name.trim().to_ascii_lowercase();
+                if !name.chars().next().is_some_and(|c| c.is_alphabetic())
+                    || !name.chars().all(|c| c.is_alphanumeric() || c == '_')
+                {
+                    return Err("unsupported R series name".into());
+                }
                 let mut value = expression_to_r(expression)?;
                 if self.sampled {
                     // outside the sample a series keeps what it had
-                    let old = if self.series.contains(&name) { &name } else { "NA_real_" };
-                    value = format!("if_else(.sample, as.numeric({value}), {old})");
+                    // Imported columns aren't known until the CSV is read in R.
+                    // Inspect the data mask at runtime rather than assuming a
+                    // name that has not appeared in a prior mutate is new.
+                    let old = format!("if (\"{name}\" %in% names(.env$data)) as.numeric(.data[[\"{name}\"]]) else NA_real_");
+                    value = format!("if_else(.rustviews_sample, as.numeric({value}), {old})");
                 }
                 self.code
                     .push_str(&format!("\ndata <- data |>\n  mutate({name} = {value})\n"));
-                self.series.push(name);
+
                 Ok(())
             }
             "smpl" => self.sample(rest),
@@ -84,6 +91,9 @@ impl Script {
         }
         let rest = rest.trim();
         if rest.is_empty() {
+            if self.sampled {
+                self.code.push_str("\ndata <- data |> select(-.rustviews_sample)\n");
+            }
             self.sampled = false;
             return Ok(());
         }
@@ -95,7 +105,7 @@ impl Script {
         let condition = expression_to_r(condition)?;
         // a missing condition leaves the observation out
         self.code.push_str(&format!(
-            "\ndata <- data |>\n  mutate(.sample = coalesce({condition}, FALSE))\n"
+            "\ndata <- data |>\n  mutate(.rustviews_sample = {{ .value <- as.numeric({condition}); is.finite(.value) & .value != 0 }})\n"
         ));
         self.sampled = true;
         Ok(())
@@ -114,6 +124,9 @@ impl Script {
             let plain = value.chars().all(|c| c.is_alphanumeric() || c == '_');
             Ok(if plain { value } else { format!("I({value})") })
         };
+        if regressors.is_empty() {
+            return Err("ls needs at least one regressor".into());
+        }
         let constant = regressors.iter().any(|r| r.eq_ignore_ascii_case("c"));
         let mut right = Vec::new();
         for regressor in regressors.iter().filter(|r| !r.eq_ignore_ascii_case("c")) {
@@ -131,7 +144,7 @@ impl Script {
         } else {
             name.to_ascii_lowercase()
         };
-        let subset = if self.sampled { ", subset = .sample" } else { "" };
+        let subset = if self.sampled { ", subset = .rustviews_sample" } else { "" };
         self.code.push_str(&format!(
             "\n{name} <- lm({} ~ {}, data = data{subset})\nsummary({name})\n",
             term(dependent)?,
@@ -253,12 +266,19 @@ impl Reader {
     fn power(&mut self) -> Result<String, String> {
         let negated = self.peek() == Some('-');
         let mut value = self.factor()?;
+        let mut chained = false;
         while self.peek() == Some('^') {
             if negated {
                 return Err("write -x^y with parentheses".into());
             }
             self.position += 1;
-            value = format!("{value}^{}", self.factor()?);
+            let exponent = self.factor()?;
+            if chained {
+                value = format!("({value})^{exponent}");
+            } else {
+                value = format!("{value}^{exponent}");
+            }
+            chained = true;
         }
         Ok(value)
     }
@@ -313,7 +333,7 @@ impl Reader {
             // anything else followed by a number is a lag or a lead
             _ if !word.starts_with('@') => match argument.replace(' ', "").parse::<i64>() {
                 Ok(0) => Ok(word),
-                Ok(k) if k < 0 => Ok(format!("dplyr::lag({word}, {})", -k)),
+                Ok(k) if k < 0 => Ok(format!("dplyr::lag({word}, {})", k.unsigned_abs())),
                 Ok(k) => Ok(format!("dplyr::lead({word}, {k})")),
                 Err(_) => Err(format!("unsupported function: {word}")),
             },

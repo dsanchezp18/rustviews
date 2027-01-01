@@ -17,7 +17,7 @@ fn series_from_a_csv_file() {
 
 #[test]
 fn unsupported_commands_stop_the_run() {
-    let error = execute(&["var v.ls 1 2 y x".to_string()], "").unwrap_err();
+    let error = execute(&["var v.bvar 1 2 y x".to_string()], "").unwrap_err();
     assert!(error.starts_with("command not supported yet"), "{error}");
 }
 
