@@ -27,3 +27,12 @@ fn unsupported_selection_and_gaps_fail_explicitly() {
     assert!(run("y.uroot(pp,lag=1)",false).is_err());
     assert!(run("y.uroot(adf,lag=100)",false).is_err());
 }
+
+#[test]
+fn kpss_matches_independent_bartlett_reference(){
+ for (cmd,expected) in [("y.uroot(kpss,exog=const,hac=bt,band=4)",0.5522080107878472),("uroot(kpss,exog=trend,band=4) y",0.0982155696389807)] {
+  let out=run(cmd,false).unwrap();let actual:f64=out.lines().find_map(|l|l.strip_prefix("kpss,")).unwrap().parse().unwrap();assert!((actual-expected).abs()<1e-10,"{actual}");
+  assert!(out.contains("critical_5pct,"));
+ }
+ assert!(run("y.uroot(kpss,band=4)",true).is_err());assert!(run("y.uroot(kpss)",false).is_err());
+}
