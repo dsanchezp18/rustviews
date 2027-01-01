@@ -43,36 +43,73 @@ fn date_labels(freq: usize, start: usize, subperiod: usize, n: usize) -> Result<
         match freq {1=>format!("{year:04}"),4=>format!("{year:04}q{}",i%freq+1),_=>format!("{year:04}m{}",i%freq+1)}
     }).collect())
 }
-pub fn open(path: &Path, data_only: bool) -> Result<Imported,String> {
+pub fn open(path: &Path, data_only: bool, page: Option<usize>, undated: bool) -> Result<Imported,String> {
     let file=std::fs::File::open(path).map_err(|e|format!("cannot read WF1: {e}"))?;
     let mut b=Vec::new();
     file.take((MAX_BYTES+1) as u64).read_to_end(&mut b).map_err(|e|format!("cannot read WF1: {e}"))?;
-    parse_with_options(&b,data_only)
+    parse_page(&b,data_only,page,undated)
 }
 #[cfg(test)]
 fn parse(b: &[u8]) -> Result<Imported,String> {parse_with_options(b,false)}
-fn parse_with_options(b: &[u8],data_only:bool) -> Result<Imported,String> {
+#[cfg(test)]
+fn parse_with_options(b: &[u8],data_only:bool) -> Result<Imported,String> {parse_page(b,data_only,None,false)}
+const SIGNATURE: &[u8] = b"New MicroTSP Workfile\0";
+
+// Workfiles with extended headers link to subsequent pages at offset 144.
+// Both directory and data pointers are absolute file offsets, including
+// later pages. Old 144-byte headers have no next-page field.
+fn page_offsets(b: &[u8]) -> Result<Vec<usize>,String> {
+    let mut pages=vec![0];
+    loop {
+        let page=*pages.last().unwrap();
+        if !b.get(page..).is_some_and(|tail|tail.starts_with(SIGNATURE)) {
+            return Err("invalid WF1 page signature".into());
+        }
+        let header_end=offset(b,page+80)?;
+        let header_len=header_end.checked_sub(page).ok_or("invalid WF1 page header offset")?;
+        if header_len<144 || header_end>b.len() {return Err("invalid WF1 page header bounds".into());}
+        if header_len<148 {break;}
+        let next=u32at(b,page+144)?;
+        if next==0 {break;}
+        if next<=header_end || next>=b.len() || pages.len()>=4096 {
+            return Err("invalid WF1 next-page offset or too many pages".into());
+        }
+        pages.push(next);
+    }
+    Ok(pages)
+}
+fn parse_page(b: &[u8],data_only:bool,selection:Option<usize>,undated:bool) -> Result<Imported,String> {
     if b.len()>MAX_BYTES {return Err("WF1 exceeds 128 MiB import limit".into());}
     if b.starts_with(b"EViews File V01") {
         return Err("newer EViews WF1 (V01) is not yet supported; export CSV or supply a legacy MicroTSP workfile".into());
     }
     // Real MicroTSP exports may populate the two bytes after the NUL.
-    if !b.starts_with(b"New MicroTSP Workfile\0") {
+    if !b.starts_with(SIGNATURE) {
         return Err("not a recognized legacy EViews WF1 file".into());
     }
-    let n=u32at(b,140)?;
-    let count=u32at(b,114)?.checked_sub(1).ok_or("invalid WF1 object count")?;
+    let pages=page_offsets(b)?;
+    let index=match selection {
+        Some(n) if n>0 && n<=pages.len()=>n-1,
+        Some(_)=>return Err(format!("WF1 page does not exist ({} pages)",pages.len())),
+        None if pages.len()>1 && !data_only=>return Err(format!("WF1 contains {} pages; specify wfopen(page=N) or wfopen(dataonly,page=N)",pages.len())),
+        None=>0,
+    };
+    if pages.len()>1 {eprintln!("WF1 importing page {} of {}; other pages are not restored",index+1,pages.len());}
+    let page=pages[index];
+    let page_end=pages.get(index+1).copied().unwrap_or(b.len());
+    let n=u32at(b,page+140)?;
+    let count=u32at(b,page+114)?.checked_sub(1).ok_or("invalid WF1 object count")?;
     if n==0 || n>MAX_OBSERVATIONS || count==0 || count>4096 || n.checked_mul(count).is_none_or(|x|x>MAX_CELLS) {
         return Err("WF1 observation/object count exceeds import limits".into());
     }
-    let freq=u16at(b,124)?;
-    let start=u32at(b,128)?;
+    let freq=u16at(b,page+124)?;
+    let start=u32at(b,page+128)?;
     // Cottrell's corrected location for quarterly/monthly first period.
-    let sub=if freq==1 {1} else {u16at(b,132)?};
-    let labels=date_labels(freq,start,sub,n)?;
-    let base=offset(b,80)?.checked_add(26).ok_or("WF1 directory offset overflow")?;
+    let sub=if freq==1 {1} else {u16at(b,page+132)?};
+    let mut labels=if undated {(1..=n).map(|i|i.to_string()).collect()} else {date_labels(freq,start,sub,n)?};
+    let base=offset(b,page+80)?.checked_add(26).ok_or("WF1 directory offset overflow")?;
     let end=base.checked_add(70*count).ok_or("WF1 directory overflow")?;
-    if base<144 || end>b.len() {return Err("invalid WF1 directory bounds".into());}
+    if base<page+144 || end>page_end {return Err("invalid WF1 directory bounds".into());}
     let mut seen=HashSet::new();
     let mut spans=Vec::new();
     let mut columns=Vec::new();
@@ -104,7 +141,7 @@ fn parse_with_options(b: &[u8],data_only:bool) -> Result<Imported,String> {
         let data=u32at(b,p+14)?;
         let required=22+n*8;
         let data_end=data.checked_add(record_len).ok_or("WF1 data offset overflow")?;
-        if data<end || record_len!=required || payload_len!=n*8 || data_end>b.len() || u32at(b,data)?!=n {
+        if data<end || record_len!=required || payload_len!=n*8 || data_end>page_end || u32at(b,data)?!=n {
             return Err(format!("inconsistent or unsupported WF1 series record: {name}"));
         }
         if spans.iter().any(|&(l,r)|data<r&&l<data_end) {return Err("overlapping WF1 series records".into());}
@@ -120,6 +157,14 @@ fn parse_with_options(b: &[u8],data_only:bool) -> Result<Imported,String> {
         columns.push((name,values));
     }
     if columns.is_empty() {return Err("WF1 has no numeric series".into());}
+    // EViews' generated CROSSID and DATEID identify a conventional panel.
+    // Never pretend that repeated periods are one long time series.
+    if seen.contains("crossid") && seen.contains("dateid") {
+        if !data_only {return Err("WF1 panel identifiers detected; use wfopen(dataonly,undated,page=N) to extract rows".into());}
+        labels=(1..=n).map(|i|i.to_string()).collect();
+        eprintln!("WF1 panel identifiers detected; using row labels instead of synthetic consecutive dates");
+    }
+    if data_only {eprintln!("WF1 data-only import: saved sample and panel structure are not restored; date labels may not describe panel observations; use undated to extract row labels");}
     if !skipped.is_empty(){eprintln!("WF1 non-series objects not imported: {}",skipped.join(", "));}
     Ok(Imported{labels,columns})
 }
@@ -189,6 +234,34 @@ mod tests {
         // The actual low 32-bit pointer remains bounds-checked.
         b[184..188].copy_from_slice(&u32::MAX.to_le_bytes());
         assert!(parse(&b).is_err());
+    }
+    #[test]
+    fn selects_linked_pages_using_absolute_offsets(){
+        fn extended_page(origin:usize,next:usize,year:u32)->Vec<u8>{
+            let mut b=fixture(1,year,1);
+            b.splice(144..144,[0;8]); // extended header and next-page pointer
+            b[80..88].copy_from_slice(&((origin+152) as u64).to_le_bytes());
+            b[144..148].copy_from_slice(&(next as u32).to_le_bytes());
+            for j in 0..2 {
+                let pos=178+70*j+14;
+                let old=u32at(&b,pos).unwrap();
+                b[pos..pos+4].copy_from_slice(&((origin+old+8) as u32).to_le_bytes());
+            }
+            b
+        }
+        let next=extended_page(0,0,2000).len();
+        let mut b=extended_page(0,next,2000);
+        b.extend(extended_page(next,0,2020));
+        assert!(parse(&b).err().unwrap().contains("pages"));
+        assert_eq!(parse_page(&b,true,None,false).unwrap().labels[0],"2000");
+        assert_eq!(parse_page(&b,false,Some(2),false).unwrap().labels[0],"2020");
+        assert_eq!(parse_page(&b,true,Some(2),true).unwrap().labels[0],"1");
+        assert!(parse_page(&b,false,Some(3),false).is_err());
+        let mut cross=b.clone();
+        cross[192..196].copy_from_slice(&((next+318) as u32).to_le_bytes());
+        assert!(parse_page(&cross,true,Some(1),false).is_err());
+        b[144..148].copy_from_slice(&7u32.to_le_bytes());
+        assert!(parse_page(&b,true,Some(2),false).is_err());
     }
     #[test]
     fn dated_labels_roll_over(){
