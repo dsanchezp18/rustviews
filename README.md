@@ -13,6 +13,12 @@ cargo test
 
 `macros/tidy.prg` holds subroutines in the style of dplyr verbs. Both translators cover a small subset and stop on anything else; neither has been tested with EViews.
 
+## Build and run
+
+Install a current stable Rust toolchain with Cargo. From the repository root, run `cargo test --locked` and `cargo build --release --locked`. The executable is `target/release/rustviews` (`rustviews.exe` on Windows).
+
+The GitHub Actions build tests the CLI examples on Linux, macOS and Windows and uploads a release executable for each successful build. These binaries are prototype builds, not a guarantee of EViews compatibility.
+
 ## Not affiliated
 
 Independent project, written from scratch. Not affiliated with or endorsed by the owners of EViews. EViews is a trademark of its owner, mentioned only to describe compatibility. No EViews code, documentation or files are included.
