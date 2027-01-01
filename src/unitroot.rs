@@ -1,58 +1,79 @@
-//! Fixed-lag augmented Dickey-Fuller test regression, without p-value tables.
+//! ADF and KPSS stationarity diagnostics.
 use crate::regression;
 
 #[derive(Clone, Copy)]
 enum Deterministic { None, Constant, Trend }
-pub struct AdfOptions { lag: usize, deterministic: Deterministic }
+#[derive(Clone, Copy)]
+enum LagChoice { Fixed(usize), Auto { max: Option<usize>, bic: bool } }
+pub struct AdfOptions { choice: LagChoice, deterministic: Deterministic }
 impl AdfOptions {
     pub fn parse(method: &str) -> Result<Self, String> {
         let options = method.strip_prefix("uroot(").and_then(|s| s.strip_suffix(')')).ok_or("expected uroot(adf,lag=N)")?;
-        let mut adf = false;
-        let mut lag = None;
-        let mut exog = None;
-        for option in options.split(',') {
-            match option {
-                "adf" if !adf => adf = true,
-                "exog=none" | "none" if exog.is_none() => exog = Some(Deterministic::None),
-                "exog=const" | "const" if exog.is_none() => exog = Some(Deterministic::Constant),
-                "exog=trend" | "trend" if exog.is_none() => exog = Some(Deterministic::Trend),
-                _ if option.starts_with("lag=") && lag.is_none() => {
-                    lag = Some(option[4..].parse::<usize>().ok().filter(|n| *n <= 1000).ok_or("lag must be an integer between 0 and 1000")?);
-                }
-                _ => return Err(format!("unsupported unit-root option: {option}")),
-            }
-        }
-        if !adf { return Err("only explicit ADF is supported".into()); }
-        Ok(Self { lag: lag.ok_or("ADF requires a fixed lag length")?, deterministic: exog.unwrap_or(Deterministic::Constant) })
+        let (mut adf,mut lag,mut exog,mut max,mut bic)=(false,None,None,None,None);
+        let parse=|s:&str|s.parse::<usize>().ok().filter(|n|*n<=1000).ok_or("lag must be an integer between 0 and 1000");
+        for option in options.split(',') {match option {
+            "adf" if !adf => adf=true,
+            "exog=none"|"none" if exog.is_none()=>exog=Some(Deterministic::None),
+            "exog=const"|"const" if exog.is_none()=>exog=Some(Deterministic::Constant),
+            "exog=trend"|"trend" if exog.is_none()=>exog=Some(Deterministic::Trend),
+            "lagmethod=aic" if bic.is_none()=>bic=Some(false),
+            "lagmethod=sic"|"lagmethod=bic" if bic.is_none()=>bic=Some(true),
+            _ if option.starts_with("lag=")&&lag.is_none()=>lag=Some(parse(&option[4..])?),
+            _ if option.starts_with("maxlag=")&&max.is_none()=>max=Some(parse(&option[7..])?),
+            _=>return Err(format!("unsupported unit-root option: {option}")),
+        }}
+        if !adf{return Err("only explicit ADF is supported".into());}
+        let choice=if let Some(lag)=lag{if max.is_some()||bic.is_some(){return Err("cannot combine fixed and automatic ADF lag options".into());}LagChoice::Fixed(lag)}else{LagChoice::Auto{max,bic:bic.unwrap_or(true)}};
+        Ok(Self{choice,deterministic:exog.unwrap_or(Deterministic::Constant)})
     }
 }
-
-/// Regress Δy_t on y_(t-1), lagged Δy terms and the chosen deterministic terms.
-/// The t statistic for the lagged level is the ADF statistic, not a Student-t
-/// statistic for hypothesis testing; applicable Dickey-Fuller critical values
-/// depend on specification and sample size and are intentionally not supplied.
-pub fn adf(name: &str, values: &[f64], sample: &[bool], options: AdfOptions) -> Result<String,String> {
-    let lag = options.lag;
-    let mut y = Vec::new();
-    let mut columns = vec![Vec::new(); lag + 1 + match options.deterministic { Deterministic::None => 0, Deterministic::Constant => 1, Deterministic::Trend => 2 }];
-    let mut last = None;
-    for t in lag+1..values.len() {
-        if !sample[t] || !values[t-lag-1..=t].iter().all(|v|v.is_finite()) { continue; }
-        if last.is_some_and(|previous| t != previous+1) { return Err("ADF requires a contiguous complete-case regression sample".into()); }
-        last = Some(t);
-        y.push(values[t]-values[t-1]);
-        columns[0].push(values[t-1]);
-        for p in 1..=lag { columns[p].push(values[t-p]-values[t-p-1]); }
-        if !matches!(options.deterministic, Deterministic::None) { columns[lag+1].push(1.0); }
-        if matches!(options.deterministic, Deterministic::Trend) { columns[lag+2].push(t as f64+1.0); }
+fn deterministic_count(d:Deterministic)->usize{match d{Deterministic::None=>0,Deterministic::Constant=>1,Deterministic::Trend=>2}}
+fn adf_regression(values:&[f64],sample:&[bool],lag:usize,burn:usize,det:Deterministic)->Result<(regression::Fit,usize,usize),String>{
+    let mut y=Vec::new();let mut columns=vec![Vec::new();lag+1+deterministic_count(det)];let mut last=None;
+    for t in burn+1..values.len(){
+        // Require the same availability window for all candidate lag orders.
+        if !sample[t]||!values[t-burn-1..=t].iter().all(|v|v.is_finite()){continue;}
+        if last.is_some_and(|previous|t!=previous+1){return Err("ADF requires a contiguous complete-case regression sample".into());}last=Some(t);
+        y.push(values[t]-values[t-1]);columns[0].push(values[t-1]);for p in 1..=lag{columns[p].push(values[t-p]-values[t-p-1]);}
+        if !matches!(det,Deterministic::None){columns[lag+1].push(1.0);}if matches!(det,Deterministic::Trend){columns[lag+2].push(t as f64+1.0);}
     }
-    if y.iter().chain(columns.iter().flatten()).any(|v|!v.is_finite()) { return Err("non-finite ADF regression data".into()); }
-    let fit = regression::fit(&y, &columns)?;
-    let se = fit.std_errors[0];
-    let statistic = fit.coefficients[0]/se;
-    if !statistic.is_finite() || se <= 0.0 { return Err("ADF test statistic is undefined".into()); }
-    let deterministic = match options.deterministic { Deterministic::None => "none", Deterministic::Constant => "constant", Deterministic::Trend => "constant and trend" };
-    Ok(format!("ADF unit-root statistic: {name}\nobservations: {}\nstatistic,value\nadf_t,{statistic}\nlagged_level_coefficient,{}\nstd_error,{se}\nlagged_differences,{lag}\ndeterministic,{deterministic}\np_value,NA\ncritical_values,NA\n\n", y.len(),fit.coefficients[0]))
+    if y.iter().chain(columns.iter().flatten()).any(|v|!v.is_finite()){return Err("non-finite ADF regression data".into());}
+    Ok((regression::fit(&y,&columns)?,y.len(),columns.len()))
+}
+
+// MacKinnon (1994) p-value response surfaces and MacKinnon (2010) critical
+// value response surfaces, N=1. Numeric coefficients cross-checked against
+// statsmodels 0.15.0 tsa/adfvalues.py; see THIRD_PARTY_STATS.md.
+fn inference(t:f64,n:usize,det:Deterministic)->(f64,[f64;3]){
+    let (min,max,star,small,large,crit)=match det{
+        Deterministic::None=>(-19.04,f64::INFINITY,-1.04,[0.6344,1.2378,0.032496],[0.4797,0.93557,-0.06999,0.033066],[[-2.56574,-2.2358,-3.627,0.0],[-1.941,-0.2686,-3.365,31.223],[-1.61682,0.2656,-2.714,25.364]]),
+        Deterministic::Constant=>(-18.83,2.74,-1.61,[2.1659,1.4412,0.038269],[1.7339,0.93202,-0.12745,-0.010368],[[-3.43035,-6.5393,-16.786,-79.433],[-2.86154,-2.8903,-4.234,-40.04],[-2.56677,-1.5384,-2.809,0.0]]),
+        Deterministic::Trend=>(-16.18,0.7,-2.89,[3.2512,1.6047,0.049588],[2.5261,0.61654,-0.37956,-0.060285],[[-3.95877,-9.0531,-28.428,-134.155],[-3.41049,-4.3904,-9.036,-45.374],[-3.12705,-2.5856,-3.925,-22.38]]),
+    };
+    let poly=|c:&[f64],x:f64|c.iter().rev().fold(0.0,|a,b|a*x+b);
+    let p=if t<min{0.0}else if t>max{1.0}else{normal_cdf(poly(if t<=star{&small[..]}else{&large[..]},t))};
+    (p,crit.map(|c|poly(&c,1.0/n as f64)))
+}
+// Normal CDF approximation (Abramowitz & Stegun 26.2.17), max absolute
+// error ~7.5e-8. Evaluate the tail directly for negative inputs.
+fn normal_cdf(x:f64)->f64{let z=x.abs();let t=1.0/(1.0+0.2316419*z);let tail=(-z*z/2.0).exp()/ (2.0*std::f64::consts::PI).sqrt()*t*(0.319381530+t*(-0.356563782+t*(1.781477937+t*(-1.821255978+t*1.330274429))));if x<0.0{tail}else{1.0-tail}}
+
+pub fn adf(name:&str,values:&[f64],sample:&[bool],options:AdfOptions)->Result<String,String>{
+    let det=options.deterministic;
+    let (lag,selection)=match options.choice{
+        LagChoice::Fixed(p)=>(p,"fixed"),
+        LagChoice::Auto{max,bic}=>{
+            let available=sample.iter().zip(values).filter(|(s,v)|**s&&v.is_finite()).count();
+            let default=((12.0*(available as f64/100.0).powf(0.25)).ceil() as usize).min((available/2).saturating_sub(deterministic_count(det)+1));
+            let max=max.unwrap_or(default);if max>100{return Err("automatic ADF maxlag cannot exceed 100".into());}
+            let mut best=None;
+            for p in 0..=max{let (fit,n,k)=adf_regression(values,sample,p,max,det)?;let rss=fit.se_regression.powi(2)*(n-k) as f64;if rss<=0.0||!rss.is_finite(){return Err("undefined ADF information criterion".into());}let score=n as f64*(rss/n as f64).ln()+k as f64*if bic{(n as f64).ln()}else{2.0};if best.is_none_or(|(_,old)|score<old){best=Some((p,score));}}
+            (best.ok_or("no feasible ADF order")?.0,if bic{"SIC"}else{"AIC"})
+        }
+    };
+    let (fit,n,_)=adf_regression(values,sample,lag,lag,det)?;let se=fit.std_errors[0];let t=fit.coefficients[0]/se;if !t.is_finite()||se<=0.0{return Err("ADF test statistic is undefined".into());}
+    let deterministic=match det{Deterministic::None=>"none",Deterministic::Constant=>"constant",Deterministic::Trend=>"constant and trend"};let (p,critical)=inference(t,n,det);
+    Ok(format!("ADF unit-root statistic: {name}\nobservations: {n}\nstatistic,value\nadf_t,{t}\nlagged_level_coefficient,{}\nstd_error,{se}\nlagged_differences,{lag}\nlag_selection,{selection}\ndeterministic,{deterministic}\np_value_approx,{p}\ncritical_1pct,{}\ncritical_5pct,{}\ncritical_10pct,{}\n\n",fit.coefficients[0],critical[0],critical[1],critical[2]))
 }
 
 /// KPSS stationarity statistic with explicit Bartlett bandwidth B, i.e.
