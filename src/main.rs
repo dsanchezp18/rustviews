@@ -2,6 +2,10 @@ use std::{env, fs, process::ExitCode};
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
+    if matches!(args.as_slice(), [arg] if arg == "--licenses") {
+        print!("{}", include_str!("../THIRD_PARTY_STATS.md"));
+        return ExitCode::SUCCESS;
+    }
     if args.first().is_some_and(|command| command == "ui") {
         return ui(args.get(1).map_or(".", String::as_str));
     }
