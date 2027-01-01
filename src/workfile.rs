@@ -109,10 +109,25 @@ impl Workfile {
             }
             "smpl" => self.set_sample(rest),
             "var" => self.vector_autoregression(rest),
+            "arima" => self.arima(rest),
             "stats" => self.describe(rest, false),
             "cor" => self.describe(rest, true),
             _ => Err("command not supported yet".into()),
         }
+    }
+
+    fn arima(&mut self, specification:&str)->Result<(),String>{
+        if self.length==0{return Err("no data has been loaded".into());}
+        let words:Vec<&str>=specification.split_whitespace().collect();
+        let [name,p,d,q,options @ ..]=words.as_slice() else {return Err("expected arima SERIES p d q [constant|noconst] [forecast=N]".into());};
+        let parse=|v:&str|v.parse::<usize>().map_err(|_|"ARIMA orders must be nonnegative integers".to_string());
+        let (p,d,q)=(parse(p)?,parse(d)?,parse(q)?);
+        let mut constant=d==0;let mut forecast=0;let mut specified=false;
+        for option in options {match option.to_ascii_lowercase().as_str(){"constant" if !specified=>{constant=true;specified=true;},"noconst" if !specified=>{constant=false;specified=true;},v if v.starts_with("forecast=")&&forecast==0=>{forecast=parse(&v[9..])?;if !(1..=100).contains(&forecast){return Err("forecast horizon must be 1 to 100".into());}},_=>return Err(format!("unsupported ARIMA option: {option}"))}}
+        let name=name.to_ascii_lowercase();let series=self.series.get(&name).ok_or_else(||format!("unknown series: {name}"))?;
+        let rows:Vec<usize>=(0..self.length).filter(|&i|self.sample[i]&&series[i].is_finite()).collect();if rows.windows(2).any(|w|w[1]!=w[0]+1){return Err("ARIMA requires contiguous complete observations".into());}
+        let values:Vec<f64>=rows.iter().map(|&i|series[i]).collect();
+        self.report.push_str(&crate::arima::estimate(&name,&values,p,d,q,constant,forecast)?);Ok(())
     }
 
     fn vector_autoregression(&mut self, specification: &str) -> Result<(), String> {
