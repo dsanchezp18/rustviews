@@ -188,6 +188,15 @@ impl<'a> Parser<'a> {
         while self.raw().is_some_and(|d| d.is_ascii_digit() || d == '.') {
             self.position += 1;
         }
+        if self.position > start && matches!(self.raw(), Some('e' | 'E')) {
+            self.position += 1;
+            if matches!(self.raw(), Some('+' | '-')) {
+                self.position += 1;
+            }
+            while self.raw().is_some_and(|d| d.is_ascii_digit()) {
+                self.position += 1;
+            }
+        }
         let number: String = self.characters[start..self.position].iter().collect();
         number
             .parse()
@@ -218,10 +227,14 @@ impl<'a> Parser<'a> {
             if matches!(self.peek(), Some('-' | '+')) {
                 self.position += 1;
             }
-            offset = (sign * self.number()?) as isize;
+            let lag = sign * self.number()?;
+            if !lag.is_finite() || lag.fract() != 0.0 || lag < isize::MIN as f64 || lag >= -(isize::MIN as f64) {
+                return Err("lag or lead must be an integer in range".into());
+            }
+            offset = lag as isize;
             self.expect(')')?;
         }
-        let index = usize::try_from(self.t + offset).ok();
+        let index = self.t.checked_add(offset).and_then(|t| usize::try_from(t).ok());
         Ok(index.and_then(|i| values.get(i)).copied().unwrap_or(f64::NAN))
     }
 
