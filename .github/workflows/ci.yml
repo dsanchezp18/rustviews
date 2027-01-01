@@ -37,6 +37,9 @@ jobs:
           grep -F 'residual-bootstrap percentile intervals' econometrics.txt
           cargo +stable run --locked --release -- run examples/panel.prg > panel.txt
           grep -F 'two-way fixed effects' panel.txt
+          cargo +stable run --locked --release -- run examples/gmm.prg > gmm.txt
+          grep -F 'Dynamic panel difference GMM' gmm.txt
+          grep -F 'rank_minimum_distance,' gmm.txt
       - uses: actions/upload-artifact@v4
         with:
           name: rustviews-${{ matrix.os }}

@@ -111,12 +111,48 @@ fn effective_f(y:&[f64],z:&[Vec<f64>],excluded:&[usize],included:&[Vec<f64>])->R
 }
 // Anderson-Rubin test of one hypothesized endogenous coefficient. Unlike
 // the 2SLS Wald test, validity does not require strong first-stage instruments.
-pub fn anderson_rubin(y:&[f64],x:&[Vec<f64>],z:&[Vec<f64>],regressors:&[String],instruments:&[String],null:f64)->Result<String,String>{
+pub fn anderson_rubin(y:&[f64],x:&[Vec<f64>],z:&[Vec<f64>],regressors:&[String],instruments:&[String],null:&[f64])->Result<String,String>{
     let endogenous:Vec<usize>=regressors.iter().enumerate().filter(|(_,s)|!instruments.contains(s)).map(|(i,_)|i).collect();
-    if endogenous.len()!=1{return Err("Anderson-Rubin requires exactly one endogenous regressor, with all included exogenous regressors listed as instruments".into());}
+    if endogenous.is_empty()||endogenous.len()!=null.len(){return Err("Anderson-Rubin requires one hypothesized coefficient per endogenous regressor, in structural order; list all exogenous regressors as instruments".into());}
     let excluded:Vec<usize>=instruments.iter().enumerate().filter(|(_,s)|!regressors.contains(s)).map(|(i,_)|i).collect();
-    let j=endogenous[0];let adjusted:Vec<f64>=y.iter().zip(&x[j]).map(|(y,x)|y-null*x).collect();
-    if !null.is_finite()||adjusted.iter().any(|v|!v.is_finite()){return Err("invalid Anderson-Rubin null".into());}
+    let adjusted:Vec<f64>=y.iter().enumerate().map(|(i,y)|y-endogenous.iter().zip(null).map(|(&j,b)|x[j][i]*b).sum::<f64>()).collect();
+    if null.iter().any(|v|!v.is_finite())||adjusted.iter().any(|v|!v.is_finite()){return Err("invalid Anderson-Rubin null".into());}
     let w=robust_wald(&adjusted,z,&excluded,false)?;let df=excluded.len();
-    Ok(format!("Anderson-Rubin HC0 test: {} = {null}\nobservations: {}\nstatistic,value\nwald_chi2,{w}\ndf,{df}\np_value,{}\n\n",regressors[j],y.len(),crate::distributions::chi_square_tail(w,df)))
+    let hypothesis=endogenous.iter().zip(null).map(|(&j,b)|format!("{} = {b}",regressors[j])).collect::<Vec<_>>().join("; ");
+    Ok(format!("Anderson-Rubin HC0 test: {hypothesis}\nobservations: {}\nstatistic,value\nwald_chi2,{w}\ndf,{df}\np_value,{}\n\n",y.len(),crate::distributions::chi_square_tail(w,df)))
+}
+
+// Heteroskedasticity-robust reduced-form minimum-distance rank test for
+// exactly two endogenous regressors. Under rank one, the unidentified
+// direction lies on a circle; minimizing its Wald criterion removes one
+// nuisance parameter. This is a rank test, not a weak-IV bias test or a
+// claim of numerical Kleibergen-Paap parity.
+pub fn rank_two(x:&[Vec<f64>],z:&[Vec<f64>],regressors:&[String],instruments:&[String])->Result<String,String>{
+    let end:Vec<usize>=regressors.iter().enumerate().filter(|(_,s)|!instruments.contains(s)).map(|(i,_)|i).collect();
+    let excluded:Vec<usize>=instruments.iter().enumerate().filter(|(_,s)|!regressors.contains(s)).map(|(i,_)|i).collect();
+    let q=excluded.len();let n=x[0].len();if end.len()!=2||!(2..=32).contains(&q)||n<=z.len(){return Err("IV rank test requires two endogenous regressors, 2..32 excluded instruments, and residual degrees of freedom".into());}
+    let qr=Qr::new(z)?;let beta:Vec<Vec<f64>>=end.iter().map(|&j|qr.solve(&x[j])).collect();
+    let errors:Vec<Vec<f64>>=end.iter().zip(&beta).map(|(&j,b)|(0..n).map(|i|x[j][i]-z.iter().zip(b).map(|(v,b)|v[i]*b).sum::<f64>()).collect()).collect();
+    let influence:Vec<Vec<f64>>=excluded.iter().map(|&j|(0..n).map(|i|qr.influence(j,i)).collect()).collect();
+    let (mut v1,mut v2,mut v12)=(vec![vec![0.0;q];q],vec![vec![0.0;q];q],vec![vec![0.0;q];q]);
+    for i in 0..q{for j in 0..=i{for t in 0..n{let a=influence[i][t]*influence[j][t];v1[i][j]+=a*errors[0][t].powi(2);v2[i][j]+=a*errors[1][t].powi(2);v12[i][j]+=a*errors[0][t]*errors[1][t];}
+        v1[j][i]=v1[i][j];v2[j][i]=v2[i][j];v12[j][i]=v12[i][j];}}
+    let objective=|angle:f64|->f64{
+        let (s,c)=angle.sin_cos();
+        let b:Vec<f64>=excluded.iter().map(|&j|c*beta[0][j]+s*beta[1][j]).collect();
+        let v:Vec<Vec<f64>>=(0..q).map(|i|(0..q).map(|j|c*c*v1[i][j]+s*s*v2[i][j]+2.0*c*s*v12[i][j]).collect()).collect();
+        match crate::gmm::inverse_spd(&v){Ok(inv)=>{let w:Vec<f64>=inv.iter().map(|r|dot(r,&b)).collect();dot(&b,&w).max(0.0)},Err(_)=>f64::INFINITY}
+    };
+    let grid=720;let step=std::f64::consts::PI/grid as f64;
+    let values:Vec<f64>=(0..grid).map(|i|objective(i as f64*step)).collect();
+    if values.iter().any(|v|!v.is_finite()){return Err("singular covariance along a rank-test direction".into());}
+    let mut best=values.iter().copied().fold(f64::INFINITY,f64::min);
+    // Refine every bracketed local minimum (period pi, sign immaterial).
+    for i in 0..grid{if values[i]<=values[(i+grid-1)%grid]&&values[i]<=values[(i+1)%grid]{
+        let mut a=(i as f64-1.0)*step;let mut b=(i as f64+1.0)*step;
+        for _ in 0..60{let c=a+(b-a)/3.0;let d=b-(b-a)/3.0;if objective(c)<=objective(d){b=d;}else{a=c;}}
+        best=best.min(objective((a+b)/2.0));
+    }}
+    let df=q-1;
+    Ok(format!("Robust reduced-form rank test (two endogenous; regular rank-one null)\nobservations: {n}\nstatistic,value\nrank_minimum_distance,{best}\ndf,{df}\np_value,{}\n\n",crate::distributions::chi_square_tail(best,df)))
 }

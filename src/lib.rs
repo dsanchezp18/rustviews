@@ -5,6 +5,8 @@ use std::collections::HashMap;
 
 mod arithmetic;
 mod condition;
+mod gmm;
+mod dpd;
 mod distributions;
 mod periods;
 mod panel;
