@@ -37,6 +37,15 @@ impl Workfile {
         let rest = rest.trim();
         let lower = keyword.to_ascii_lowercase();
 
+        // Options have no embedded whitespace in this subset.
+        if lower.starts_with("ls(") {
+            return self.least_squares_cov("", rest, regression::Covariance::parse(&lower)?);
+        }
+        if let Some((name, method)) = lower.split_once('.') {
+            if method.starts_with("ls(") {
+                return self.least_squares_cov(name, rest, regression::Covariance::parse(method)?);
+            }
+        }
         // `eq.ls y c x`, where eq names the equation
         if let Some((name, "ls")) = lower.split_once('.') {
             return self.least_squares(name, rest);
@@ -46,10 +55,7 @@ impl Workfile {
             "equation" => match rest.split_once(char::is_whitespace) {
                 Some((declared, terms)) => {
                     let (name, method) = declared.split_once('.').unwrap_or((declared, ""));
-                    if !method.eq_ignore_ascii_case("ls") {
-                        return Err("only least squares is supported".into());
-                    }
-                    self.least_squares(name, terms)
+                    self.least_squares_cov(name, terms, regression::Covariance::parse(&method.to_ascii_lowercase())?)
                 }
                 // a declaration without an estimate has nothing to do yet
                 None if !rest.contains('.') => Ok(()),
@@ -182,6 +188,10 @@ impl Workfile {
 
     /// `ls y c x x(-1)`: rows with any missing value are left out.
     fn least_squares(&mut self, name: &str, specification: &str) -> Result<(), String> {
+        self.least_squares_cov(name, specification, regression::Covariance::Ordinary)
+    }
+
+    fn least_squares_cov(&mut self, name: &str, specification: &str, covariance: regression::Covariance) -> Result<(), String> {
         if self.length == 0 {
             return Err("no data has been loaded".into());
         }
@@ -207,17 +217,21 @@ impl Workfile {
         let complete: Vec<usize> = (0..self.length)
             .filter(|&t| self.sample[t] && columns.iter().all(|column| column[t].is_finite()))
             .collect();
+        // HAC lag weights refer to consecutive rows, not compressed gaps.
+        if matches!(covariance, regression::Covariance::Hac { .. }) && complete.windows(2).any(|w| w[1] != w[0]+1) {
+            return Err("HAC requires a contiguous complete-case sample".into());
+        }
         for column in &mut columns {
             *column = complete.iter().map(|&t| column[t]).collect();
         }
         let y = columns.remove(0);
-        let fit = regression::fit(&y, &columns)?;
+        let fit = if matches!(covariance, regression::Covariance::Ordinary) { regression::fit(&y, &columns)? } else { regression::fit_with_covariance(&y, &columns, covariance)? };
 
         let name = if name.is_empty() { "untitled" } else { name };
         self.report.push_str(&format!(
-            "equation {name}: {dependent} by least squares\nobservations: {}\n\
+            "equation {name}: {dependent} by least squares{}\nobservations: {}\n\
              variable,coefficient,std_error,t_statistic\n",
-            y.len()
+            covariance.label(), y.len()
         ));
         for ((term, b), se) in regressors.iter().zip(&fit.coefficients).zip(&fit.std_errors) {
             self.report.push_str(&format!("{term},{b},{se},{}\n", b / se));
