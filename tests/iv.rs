@@ -14,3 +14,20 @@ fn overidentified_tsls_matches_numpy_structural_covariance(){
 fn invalid_instrument_sets_are_rejected(){
  assert!(run("under","tsls y c x @ c").is_err());assert!(run("rank","iv.tsls y c x @ z1 z1").unwrap_err().contains("rank-deficient"));assert!(run("noat","tsls y c x").is_err());
 }
+
+#[test]
+fn robust_iv_and_classical_diagnostics_match_numpy_scipy(){
+ let out=run("white","equation iv.tsls(cov=white) y c x @ z1 z2").unwrap();
+ assert!(out.contains("White HC1"));
+ for (line,expected) in out.lines().skip(3).take(2).zip([0.82667371,0.14585626]){let se=line.split(',').nth(2).unwrap().parse::<f64>().unwrap();assert!((se-expected).abs()<1e-8);}
+ assert!(!out.contains("sargan_statistic"));
+ let out=run("diag","tsls y c x @ z1 z2").unwrap();
+ let value=|name:&str|out.lines().find_map(|l|l.strip_prefix(name)).unwrap().parse::<f64>().unwrap();
+ assert!((value("sargan_statistic,")-3.076767685304219).abs()<1e-10);
+ assert!((value("sargan_p_value,")-0.07941821450588199).abs()<1e-10);
+ let line=out.lines().find(|l|l.starts_with("x,2,")).unwrap();let parts:Vec<&str>=line.split(',').collect();assert!((parts[3].parse::<f64>().unwrap()-29.911603898782754).abs()<1e-10);assert!((parts[6].parse::<f64>().unwrap()-0.00037204675487423767).abs()<1e-12);
+}
+#[test]
+fn no_constant_iv_does_not_implicitly_add_an_instrument(){
+ let out=run("noc","tsls y x @ z1").unwrap();assert!(!out.contains("sargan_statistic"));assert!(out.contains("x,1,"));
+}

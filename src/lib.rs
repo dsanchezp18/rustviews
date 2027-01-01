@@ -5,6 +5,7 @@ use std::collections::HashMap;
 
 mod arithmetic;
 mod condition;
+mod distributions;
 mod periods;
 mod regression;
 mod instrumental;
@@ -14,6 +15,7 @@ mod statistics;
 mod unitroot;
 mod var_model;
 mod arima;
+mod arima_ml;
 mod strings;
 mod tidy;
 mod workfile;

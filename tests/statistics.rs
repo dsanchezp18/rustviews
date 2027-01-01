@@ -1,6 +1,7 @@
 use rustviews::execute;
 fn run(cmd: &str) -> Result<String,String> {
-    let dir = std::env::temp_dir().join("rustviews_stats_reference");
+    static NEXT:std::sync::atomic::AtomicUsize=std::sync::atomic::AtomicUsize::new(0);
+    let dir = std::env::temp_dir().join(format!("rustviews_stats_{}_{}",std::process::id(),NEXT.fetch_add(1,std::sync::atomic::Ordering::Relaxed)));
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("data.csv"), "x,y,z\n1,5,2\n2,3,2\n4,7,2\n8,NA,2\nNA,9,2\n").unwrap();
     execute(&["wfopen data.csv".into(), cmd.into()], dir.to_str().unwrap())

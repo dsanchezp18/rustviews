@@ -38,8 +38,8 @@ impl Workfile {
         let rest = rest.trim();
         let lower = keyword.to_ascii_lowercase();
 
-        if lower == "tsls" { return self.two_stage_least_squares("untitled", rest); }
-        if let Some((name, "tsls")) = lower.split_once('.') { return self.two_stage_least_squares(name, rest); }
+        if lower=="tsls"||lower.starts_with("tsls(") {return self.two_stage_least_squares("untitled",rest,iv_covariance(&lower)?);}
+        if let Some((name,method))=lower.split_once('.') {if method=="tsls"||method.starts_with("tsls("){return self.two_stage_least_squares(name,rest,iv_covariance(method)?);}}
         // Options have no embedded whitespace in this subset.
         if lower.starts_with("ls(") {
             return self.least_squares_cov("", rest, regression::Covariance::parse(&lower)?);
@@ -49,10 +49,16 @@ impl Workfile {
                 return self.least_squares_cov(name, rest, regression::Covariance::parse(method)?);
             }
         }
-        if let Some((name, method @ ("forecast" | "irf"))) = lower.split_once('.') {
-            let horizon = rest.parse::<usize>().ok().filter(|n|(1..=100).contains(n)).ok_or("forecast/IRF horizon must be an integer from 1 to 100")?;
+        if let Some((name,"irfboot"))=lower.split_once('.'){
+            let args:Vec<&str>=rest.split_whitespace().collect();let [horizon,reps,seed]=args.as_slice() else{return Err("expected VAR.irfboot horizon repetitions seed".into());};
+            let horizon=horizon.parse::<usize>().map_err(|_|"invalid bootstrap horizon")?;let reps=reps.parse::<usize>().map_err(|_|"invalid bootstrap replications")?;let seed=seed.parse::<u64>().map_err(|_|"invalid bootstrap seed")?;
+            let model=self.var_models.get(name).ok_or_else(||format!("unknown VAR model: {name}"))?;
+            self.report.push_str(&model.irf_bootstrap(name,horizon,reps,seed)?);return Ok(());
+        }
+        if let Some((name, method @ ("forecast" | "irf" | "fevd" | "granger"))) = lower.split_once('.') {
+            let horizon=if method=="granger"{if !rest.is_empty(){return Err("VAR Granger takes no arguments".into());}0}else{rest.parse::<usize>().ok().filter(|n|(1..=100).contains(n)).ok_or("forecast/IRF/FEVD horizon must be an integer from 1 to 100")?};
             let model = self.var_models.get(name).ok_or_else(||format!("unknown VAR model: {name}"))?;
-            let report = if method == "forecast" { model.forecast(name, horizon)? } else { model.irf(name,horizon)? };
+            let report = match method{"forecast"=>model.forecast(name,horizon)?,"irf"=>model.irf(name,horizon)?,"fevd"=>model.fevd(name,horizon)?,_=>model.granger(name)?};
             self.report.push_str(&report);
             return Ok(());
         }
@@ -76,7 +82,7 @@ impl Workfile {
             "equation" => match rest.split_once(char::is_whitespace) {
                 Some((declared, terms)) => {
                     let (name, method) = declared.split_once('.').unwrap_or((declared, ""));
-                    if method.eq_ignore_ascii_case("tsls") { self.two_stage_least_squares(name, terms) }
+                    if method.eq_ignore_ascii_case("tsls") || method.to_ascii_lowercase().starts_with("tsls(") { self.two_stage_least_squares(name, terms, iv_covariance(&method.to_ascii_lowercase())?) }
                     else { self.least_squares_cov(name, terms, regression::Covariance::parse(&method.to_ascii_lowercase())?) }
                 }
                 // a declaration without an estimate has nothing to do yet
@@ -148,15 +154,16 @@ impl Workfile {
     fn arima(&mut self, specification:&str)->Result<(),String>{
         if self.length==0{return Err("no data has been loaded".into());}
         let words:Vec<&str>=specification.split_whitespace().collect();
-        let [name,p,d,q,options @ ..]=words.as_slice() else {return Err("expected arima SERIES p d q [constant|noconst] [forecast=N]".into());};
+        let [name,p,d,q,options @ ..]=words.as_slice() else {return Err("expected arima SERIES p d q [constant|noconst] [method=css|method=ml] [seasonal=P,D,Q,S] [forecast=N]".into());};
         let parse=|v:&str|v.parse::<usize>().map_err(|_|"ARIMA orders must be nonnegative integers".to_string());
         let (p,d,q)=(parse(p)?,parse(d)?,parse(q)?);
-        let mut constant=d==0;let mut forecast=0;let mut specified=false;
-        for option in options {match option.to_ascii_lowercase().as_str(){"constant" if !specified=>{constant=true;specified=true;},"noconst" if !specified=>{constant=false;specified=true;},v if v.starts_with("forecast=")&&forecast==0=>{forecast=parse(&v[9..])?;if !(1..=100).contains(&forecast){return Err("forecast horizon must be 1 to 100".into());}},_=>return Err(format!("unsupported ARIMA option: {option}"))}}
+        let mut constant=d==0;let mut forecast=0;let mut specified=false;let mut method=None;let mut seasonal=None;
+        for option in options {match option.to_ascii_lowercase().as_str(){"constant" if !specified=>{constant=true;specified=true;},"noconst" if !specified=>{constant=false;specified=true;},"method=css" if method.is_none()=>method=Some(false),"method=ml" if method.is_none()=>method=Some(true),v if v.starts_with("seasonal=")&&seasonal.is_none()=>{let v=v[9..].split(',').map(parse).collect::<Result<Vec<_>,_>>()?;let [p,d,q,s]=v.as_slice() else{return Err("seasonal ARIMA requires P,D,Q,S".into());};seasonal=Some((*p,*d,*q,*s));},v if v.starts_with("forecast=")&&forecast==0=>{forecast=parse(&v[9..])?;if !(1..=100).contains(&forecast){return Err("forecast horizon must be 1 to 100".into());}},_=>return Err(format!("unsupported ARIMA option: {option}"))}}
+        if !specified&&seasonal.is_some_and(|(_,d,_,_)|d>0){constant=false;}
         let name=name.to_ascii_lowercase();let series=self.series.get(&name).ok_or_else(||format!("unknown series: {name}"))?;
         let rows:Vec<usize>=(0..self.length).filter(|&i|self.sample[i]&&series[i].is_finite()).collect();if rows.windows(2).any(|w|w[1]!=w[0]+1){return Err("ARIMA requires contiguous complete observations".into());}
         let values:Vec<f64>=rows.iter().map(|&i|series[i]).collect();
-        self.report.push_str(&crate::arima::estimate(&name,&values,p,d,q,constant,forecast)?);Ok(())
+        self.report.push_str(&crate::arima::estimate(&name,&values,p,d,q,constant,forecast,method.unwrap_or(false),seasonal)?);Ok(())
     }
 
     fn vector_autoregression(&mut self, specification: &str) -> Result<(), String> {
@@ -298,7 +305,7 @@ impl Workfile {
         Ok(())
     }
 
-    fn two_stage_least_squares(&mut self, name: &str, specification: &str) -> Result<(),String> {
+    fn two_stage_least_squares(&mut self, name: &str, specification: &str, covariance: regression::Covariance) -> Result<(),String> {
         if self.length == 0 {return Err("no data has been loaded".into());}
         let words:Vec<&str>=specification.split_whitespace().collect();
         let at=words.iter().position(|w|*w=="@").ok_or("tsls requires @ followed by instruments")?;
@@ -307,7 +314,7 @@ impl Workfile {
         if regressors.is_empty() {return Err("tsls needs regressors".into());}
         let mut instruments:Vec<String>=words[at+1..].iter().map(|w|w.to_ascii_lowercase()).collect();
         if instruments.is_empty(){return Err("tsls needs instruments".into());}
-        if !instruments.iter().any(|x|x=="c"){instruments.insert(0,"c".into());}
+        if regressors.iter().any(|x|x=="c")&&!instruments.iter().any(|x|x=="c"){instruments.insert(0,"c".into());}
         let column=|term:&str, constant:bool| -> Result<Vec<f64>,String> {
             if constant && term=="c" {Ok(vec![1.0;self.length])}
             else {arithmetic::evaluate_series(term,&self.series,self.length)}
@@ -318,10 +325,13 @@ impl Workfile {
         let rows:Vec<usize>=(0..self.length).filter(|&t|self.sample[t]&&y[t].is_finite()&&x.iter().chain(&z).all(|c|c[t].is_finite())).collect();
         let select=|v:&Vec<f64>|rows.iter().map(|&t|v[t]).collect::<Vec<_>>();
         let y=select(&y);let x:Vec<Vec<f64>>=x.iter().map(select).collect();let z:Vec<Vec<f64>>=z.iter().map(select).collect();
-        let fit=crate::instrumental::fit(&y,&x,&z)?;
-        let mut report=format!("equation {name}: {dependent} by two-stage least squares\nobservations: {}\nvariable,coefficient,std_error,t_statistic\n",y.len());
+        let (fit,sargan)=crate::instrumental::fit(&y,&x,&z,covariance)?;
+        let mut report=format!("equation {name}: {dependent} by two-stage least squares{}\nobservations: {}\nvariable,coefficient,std_error,t_statistic\n",covariance.label(),y.len());
         for ((term,b),se) in regressors.iter().zip(&fit.coefficients).zip(&fit.std_errors){report.push_str(&format!("{term},{b},{se},{}\n",b/se));}
-        report.push_str(&format!("r_squared,{}\nse_of_regression,{}\n\n",fit.r_squared,fit.se_regression));
+        report.push_str(&format!("r_squared,{}\nse_of_regression,{}\n",fit.r_squared,fit.se_regression));
+        if let Some(j)=sargan {let df=z.len()-x.len();report.push_str(&format!("sargan_statistic,{j}\nsargan_df,{df}\nsargan_p_value,{}\n",crate::distributions::chi_square_tail(j,df)));}
+        report.push_str(&crate::instrumental::first_stages(&x,&z,regressors,&instruments)?);
+        report.push('\n');
         self.report.push_str(&report);
         Ok(())
     }
@@ -524,4 +534,12 @@ fn fields(line: &str) -> Result<Vec<String>, String> {
         return Err("unclosed quoted CSV field (multiline fields are not supported)".into());
     }
     Ok(fields)
+}
+
+
+fn iv_covariance(method:&str)->Result<regression::Covariance,String>{
+    if method=="tsls"{return Ok(regression::Covariance::Ordinary);}
+    let ls=format!("ls{}",&method[4..]);
+    let cov=regression::Covariance::parse(&ls)?;
+    if matches!(cov,regression::Covariance::White{..}){Ok(cov)}else{Err("TSLS supports ordinary or White covariance".into())}
 }

@@ -38,3 +38,30 @@ fn recursive_forecast_and_cholesky_irf_match_numpy() {
     for (line, exp) in blocks[3].lines().skip(3).zip(irf) { assert!((line.split(',').last().unwrap().parse::<f64>().unwrap()-exp).abs()<1e-10); }
     assert!(execute(&["v.forecast 2".into()],"").unwrap_err().contains("unknown VAR"));
 }
+
+#[test]
+fn variance_decomposition_and_granger_match_numpy_scipy(){
+ let dir=std::env::temp_dir().join("rustviews_var_diagnostics");std::fs::create_dir_all(&dir).unwrap();
+ std::fs::write(dir.join("data.csv"),"x,y\n2,5\n3,2\n1,8\n4,4\n5,6\n3,4\n7,9\n5,3\n6,7\n4,8\n8,2\n7,6\n6,5\n9,8\n10,3\n8,9\n12,5\n10,7\n").unwrap();
+ let out=execute(&["wfopen data.csv".into(),"var v.ls 1 2 x y".into(),"v.fevd 3".into(),"v.granger".into()],dir.to_str().unwrap()).unwrap();
+ let blocks:Vec<&str>=out.split("\n\n").collect();
+ let shares:Vec<f64>=blocks[2].lines().skip(3).map(|l|l.split(',').last().unwrap().parse().unwrap()).collect();
+ assert_eq!(shares.len(),12);
+ for (a,b) in shares.iter().zip([1.0,0.0,0.00325638,0.99674362,0.75764128,0.24235872,0.00583632,0.99416368,0.80349404,0.19650596,0.05978730,0.94021270]){assert!((a-b).abs()<1e-8);}
+ for pair in shares.chunks(2){assert!((pair.iter().sum::<f64>()-1.0).abs()<1e-12);}
+ for (line,(f,p)) in blocks[3].lines().skip(3).zip([(3.464322587386311,0.06810024451939507),(1.1948735523808214,0.3391655308481451)]){let parts:Vec<&str>=line.split(',').collect();assert!((parts[2].parse::<f64>().unwrap()-f).abs()<1e-10);assert!((parts[5].parse::<f64>().unwrap()-p).abs()<1e-10);}
+}
+
+#[test]
+fn residual_bootstrap_is_reproducible_and_reports_ordered_pointwise_intervals(){
+ let dir=std::env::temp_dir().join("rustviews_var_diagnostics");
+ std::fs::create_dir_all(&dir).unwrap();
+ let csv="x,y\n2,5\n3,2\n1,8\n4,4\n5,6\n3,4\n7,9\n5,3\n6,7\n4,8\n8,2\n7,6\n6,5\n9,8\n10,3\n8,9\n12,5\n10,7\n";
+ std::fs::write(dir.join("bootstrap.csv"),csv).unwrap();
+ let cmds=["wfopen bootstrap.csv","var v.ls 1 2 x y","v.irfboot 2 100 42"].map(String::from);
+ let out=execute(&cmds,dir.to_str().unwrap()).unwrap();assert_eq!(out,execute(&cmds,dir.to_str().unwrap()).unwrap());
+ let block=out.split("step,response,shock,impulse_response,lower_95,upper_95\n").nth(1).unwrap();
+ let vals:Vec<Vec<f64>>=block.lines().take(12).map(|l|l.split(',').skip(3).map(|v|v.parse::<f64>().unwrap()).collect()).collect();
+ assert_eq!(vals.len(),12);assert!((vals[0][0]-1.652821366880786).abs()<1e-10);assert!(vals[0][2]>vals[0][1]);assert_eq!(vals[1],vec![0.0;3]);
+ assert!(vals.iter().all(|v|v[1].is_finite()&&v[2].is_finite()&&v[1]<=v[2]));
+}
