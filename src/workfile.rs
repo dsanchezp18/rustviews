@@ -7,6 +7,14 @@ use crate::{
     periods, regression, strings,
 };
 
+// Retain fitted OLS objects, independently of subsequent changes to data or
+// sample. Residuals are a snapshot; static forecasts use the current regressors.
+struct OlsEquation {
+    regressors: Vec<String>,
+    coefficients: Vec<f64>,
+    residuals: Vec<f64>,
+}
+
 #[derive(Default)]
 struct Workfile {
     names: Vec<String>,
@@ -18,6 +26,7 @@ struct Workfile {
     sample: Vec<bool>,
     report: String,
     var_models: std::collections::HashMap<String, crate::var_model::Model>,
+    ols_equations: std::collections::HashMap<String, OlsEquation>,
     panel: Option<(String,String,arithmetic::PanelIndex)>,
     named_samples: std::collections::HashMap<String,String>,
     groups: std::collections::HashMap<String,Vec<String>>,
@@ -65,6 +74,9 @@ impl Workfile {
             let report = match method{"forecast"=>model.forecast(name,horizon)?,"irf"=>model.irf(name,horizon)?,"fevd"=>model.fevd(name,horizon)?,_=>model.granger(name)?};
             self.report.push_str(&report);
             return Ok(());
+        }
+        if let Some((name,method @ ("makeresids" | "fit" | "fit(f=na)")))=lower.split_once('.') {
+            return self.ols_output(name,method,rest);
         }
         // `eq.ls y c x`, where eq names the equation
         if let Some((name, "ls")) = lower.split_once('.') {
@@ -182,7 +194,7 @@ impl Workfile {
                     return Err("unsupported series name".into());
                 }
                 if self.alpha.contains_key(&name.to_ascii_lowercase()){return Err("imported alpha series are read-only".into());}
-                if self.groups.contains_key(&name.to_ascii_lowercase())||self.named_samples.contains_key(&name.to_ascii_lowercase()){return Err("series name conflicts with a group or named sample".into());}
+                if self.groups.contains_key(&name.to_ascii_lowercase())||self.named_samples.contains_key(&name.to_ascii_lowercase())||self.ols_equations.contains_key(&name.to_ascii_lowercase()){return Err("series name conflicts with a workfile object".into());}
                 if self.panel.as_ref().is_some_and(|(id,time,_)|name.eq_ignore_ascii_case(id)||name.eq_ignore_ascii_case(time)){return Err("cannot modify structured panel identifiers; reload the workfile first".into());}
                 // outside the sample a series keeps what it had
                 let previous = self.series.get(&name.to_ascii_lowercase());
@@ -243,7 +255,7 @@ impl Workfile {
         if name.is_empty()||!name.as_bytes()[0].is_ascii_alphabetic()||!name.bytes().all(|c|c.is_ascii_alphanumeric()||c==b'_')||name=="c"{
             return Err("invalid workfile object name".into());
         }
-        if self.alpha.contains_key(name)||self.series.contains_key(name)||self.groups.contains_key(name)||self.named_samples.contains_key(name)||self.var_models.contains_key(name){
+        if self.alpha.contains_key(name)||self.series.contains_key(name)||self.groups.contains_key(name)||self.named_samples.contains_key(name)||self.var_models.contains_key(name)||self.ols_equations.contains_key(name){
             return Err(format!("workfile object already exists: {name}"));
         }
         Ok(())
@@ -327,7 +339,7 @@ impl Workfile {
         if let Some(ids)=generated_ids{self.set("rv_unit",ids);}
         if let Some(times)=generated_times{self.set("rv_period",times);}
         self.panel=Some((id_name,time_name,index));
-        self.var_models.clear();Ok(())
+        self.var_models.clear();self.ols_equations.clear();Ok(())
     }
 
     fn dispatch_ls(&mut self,name:&str,specification:&str,method:&str)->Result<(),String>{
@@ -413,6 +425,7 @@ impl Workfile {
         if self.panel.is_some(){return Err("this estimator does not yet support structured panels".into());}
         let (declared, terms) = specification.split_once(char::is_whitespace).ok_or("expected var name.ls start end series...")?;
         let (name, method) = declared.split_once('.').ok_or("expected var name.ls")?;
+        if self.ols_equations.contains_key(&name.to_ascii_lowercase()){return Err("VAR name conflicts with an OLS equation".into());}
         let constant = match method.to_ascii_lowercase().as_str() {
             "ls" => true,
             "ls(noconst)" => false,
@@ -551,6 +564,8 @@ impl Workfile {
     }
 
     fn two_stage_least_squares(&mut self, name: &str, specification: &str, covariance: regression::Covariance, ar_null:Option<Vec<f64>>, gmm_steps:Option<usize>) -> Result<(),String> {
+        // TSLS/GMM do not yet retain an equation object. Never expose a stale OLS fit after re-estimating it with another method.
+        if ar_null.is_none(){self.ols_equations.remove(&name.to_ascii_lowercase());}
         if self.panel.is_some(){return Err("this estimator does not yet support structured panels".into());}
         if self.length == 0 {return Err("no data has been loaded".into());}
         let words:Vec<&str>=specification.split_whitespace().collect();
@@ -626,6 +641,27 @@ impl Workfile {
         let y = columns.remove(0);
         let fit = if matches!(covariance, regression::Covariance::Ordinary) { regression::fit(&y, &columns)? } else { regression::fit_with_covariance(&y, &columns, covariance)? };
 
+        if !name.is_empty(){
+            let key=name.to_ascii_lowercase();
+            if !self.ols_equations.contains_key(&key){self.check_object_name(&key)?;}
+            let stored_cells:usize=self.ols_equations.iter().filter(|(k,_)|*k!=&key).map(|(_,m)|m.residuals.len()).sum();
+            if (!self.ols_equations.contains_key(&key)&&self.ols_equations.len()>=64)||
+                stored_cells.checked_add(self.length).is_none_or(|v|v>10_000_000){
+                return Err("stored OLS model limit exceeded".into());
+            }
+            let mut residuals=vec![f64::NAN;self.length];
+            for (i,&row) in complete.iter().enumerate(){
+                let prediction:f64=columns.iter().zip(&fit.coefficients).map(|(c,b)|c[i]*b).sum();
+                let residual=y[i]-prediction;
+                if !residual.is_finite(){return Err("stored OLS residual outside numeric range".into());}
+                residuals[row]=residual;
+            }
+            self.ols_equations.insert(key,OlsEquation{
+                regressors:regressors.iter().map(|term|term.to_string()).collect(),
+                coefficients:fit.coefficients.clone(),
+                residuals,
+            });
+        }
         let name = if name.is_empty() { "untitled" } else { name };
         self.report.push_str(&format!(
             "equation {name}: {dependent} by least squares{}\nobservations: {}\n\
@@ -639,6 +675,31 @@ impl Workfile {
             "r_squared,{}\nse_of_regression,{}\n\n",
             fit.r_squared, fit.se_regression
         ));
+        Ok(())
+    }
+
+
+    fn ols_output(&mut self,name:&str,method:&str,target:&str)->Result<(),String>{
+        let target=target.to_ascii_lowercase();
+        self.check_object_name(&target)?;
+        let model=self.ols_equations.get(name).ok_or_else(||format!("unknown stored OLS equation: {name}"))?;
+        let values=if method=="makeresids"{
+            model.residuals.clone()
+        }else{
+            let cols=model.regressors.iter().map(|term|{
+                if term.eq_ignore_ascii_case("c"){Ok(vec![1.;self.length])}
+                else{arithmetic::evaluate_series(term,&self.series,self.length,None)}
+            }).collect::<Result<Vec<_>,String>>()?;
+            let mut values=vec![f64::NAN;self.length];
+            for row in 0..self.length{
+                if !self.sample[row]||cols.iter().any(|c|!c[row].is_finite()){continue;}
+                let v:f64=cols.iter().zip(&model.coefficients).map(|(c,b)|c[row]*b).sum();
+                if !v.is_finite(){return Err("OLS static forecast outside numeric range".into());}
+                values[row]=v;
+            }
+            values
+        };
+        self.set(&target,values);
         Ok(())
     }
 

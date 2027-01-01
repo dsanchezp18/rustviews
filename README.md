@@ -30,6 +30,14 @@ Independent project, written from scratch. Not affiliated with or endorsed by th
 
 MIT, see `LICENSE`.
 
+## Reusing a named OLS equation
+
+`equation eq1.ls y c x` (or `eq1.ls y c x`) retains a fitted OLS equation in memory.
+`eq1.makeresids r` creates residuals for the exact complete-case estimation sample, using a stored snapshot even if the sample or data later change.
+`eq1.fit p` or `eq1.fit(f=na) p` creates a static forecast using the fitted coefficients and current regressors; rows outside the active sample or with missing regressors remain NA. Both outputs require a new series name.
+Refitting the named equation replaces the previous fit; loading a new workfile clears fitted objects.
+The current subset does not implement dynamic equation forecasts, coefficient accessors, prediction intervals, named panel/IV equation methods, or persistence of fitted equations in workfiles. Limits: 64 stored OLS equations and 10 million stored residual cells.
+
 ## Econometrics quick start
 
 Run the complete synthetic-data example with `cargo run --locked --release -- run examples/econometrics.prg`.
