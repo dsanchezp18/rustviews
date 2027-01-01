@@ -12,6 +12,7 @@ mod source;
 mod statistics;
 mod unitroot;
 mod var_model;
+mod arima;
 mod strings;
 mod tidy;
 mod workfile;
