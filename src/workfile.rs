@@ -37,6 +37,8 @@ impl Workfile {
         let rest = rest.trim();
         let lower = keyword.to_ascii_lowercase();
 
+        if lower == "tsls" { return self.two_stage_least_squares("untitled", rest); }
+        if let Some((name, "tsls")) = lower.split_once('.') { return self.two_stage_least_squares(name, rest); }
         // Options have no embedded whitespace in this subset.
         if lower.starts_with("ls(") {
             return self.least_squares_cov("", rest, regression::Covariance::parse(&lower)?);
@@ -55,7 +57,8 @@ impl Workfile {
             "equation" => match rest.split_once(char::is_whitespace) {
                 Some((declared, terms)) => {
                     let (name, method) = declared.split_once('.').unwrap_or((declared, ""));
-                    self.least_squares_cov(name, terms, regression::Covariance::parse(&method.to_ascii_lowercase())?)
+                    if method.eq_ignore_ascii_case("tsls") { self.two_stage_least_squares(name, terms) }
+                    else { self.least_squares_cov(name, terms, regression::Covariance::parse(&method.to_ascii_lowercase())?) }
                 }
                 // a declaration without an estimate has nothing to do yet
                 None if !rest.contains('.') => Ok(()),
@@ -183,6 +186,34 @@ impl Workfile {
                 sample[from..=to].iter_mut().for_each(|included| *included = true);
             }
         }
+        Ok(())
+    }
+
+    fn two_stage_least_squares(&mut self, name: &str, specification: &str) -> Result<(),String> {
+        if self.length == 0 {return Err("no data has been loaded".into());}
+        let words:Vec<&str>=specification.split_whitespace().collect();
+        let at=words.iter().position(|w|*w=="@").ok_or("tsls requires @ followed by instruments")?;
+        let terms:Vec<String>=words[..at].iter().map(|w|w.to_ascii_lowercase()).collect();
+        let [dependent,regressors @ ..]=terms.as_slice() else {return Err("tsls needs dependent and regressors".into());};
+        if regressors.is_empty() {return Err("tsls needs regressors".into());}
+        let mut instruments:Vec<String>=words[at+1..].iter().map(|w|w.to_ascii_lowercase()).collect();
+        if instruments.is_empty(){return Err("tsls needs instruments".into());}
+        if !instruments.iter().any(|x|x=="c"){instruments.insert(0,"c".into());}
+        let column=|term:&str, constant:bool| -> Result<Vec<f64>,String> {
+            if constant && term=="c" {Ok(vec![1.0;self.length])}
+            else {arithmetic::evaluate_series(term,&self.series,self.length)}
+        };
+        let y=column(dependent,false)?;
+        let x:Vec<Vec<f64>>=regressors.iter().map(|r|column(r,true)).collect::<Result<_,_>>()?;
+        let z:Vec<Vec<f64>>=instruments.iter().map(|r|column(r,true)).collect::<Result<_,_>>()?;
+        let rows:Vec<usize>=(0..self.length).filter(|&t|self.sample[t]&&y[t].is_finite()&&x.iter().chain(&z).all(|c|c[t].is_finite())).collect();
+        let select=|v:&Vec<f64>|rows.iter().map(|&t|v[t]).collect::<Vec<_>>();
+        let y=select(&y);let x:Vec<Vec<f64>>=x.iter().map(select).collect();let z:Vec<Vec<f64>>=z.iter().map(select).collect();
+        let fit=crate::instrumental::fit(&y,&x,&z)?;
+        let mut report=format!("equation {name}: {dependent} by two-stage least squares\nobservations: {}\nvariable,coefficient,std_error,t_statistic\n",y.len());
+        for ((term,b),se) in regressors.iter().zip(&fit.coefficients).zip(&fit.std_errors){report.push_str(&format!("{term},{b},{se},{}\n",b/se));}
+        report.push_str(&format!("r_squared,{}\nse_of_regression,{}\n\n",fit.r_squared,fit.se_regression));
+        self.report.push_str(&report);
         Ok(())
     }
 
