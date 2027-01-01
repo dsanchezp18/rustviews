@@ -227,6 +227,8 @@ impl Workfile {
                 self.set(target,values);Ok(())
             },
             "wfsave(type=csv)" => self.save_csv(rest,folder),
+            "wfsave(type=wf2)" => self.save_wf2(rest,folder,false),
+            "wfsave(type=wf2,gzip)" => self.save_wf2(rest,folder,true),
             "var" => self.vector_autoregression(rest),
             "panel" => self.panel_regression(rest),
             "arima" => self.arima(rest),
@@ -272,6 +274,21 @@ impl Workfile {
             out.flush()
         })();
         result.map_err(|e|format!("CSV write failed: {e}"))
+    }
+
+
+    // Export only numeric data in the supported WF2 JSON subset. Reject
+    // structures that cannot be written without losing observation identity.
+    fn save_wf2(&self,rest:&str,folder:&str,gzip:bool)->Result<(),String>{
+        if self.panel.is_some() || !self.alpha.is_empty(){
+            return Err("WF2 export does not support panel structure or alpha series; use CSV".into());
+        }
+        let file=rest.trim_matches('"');
+        if !file.to_ascii_lowercase().ends_with(".wf2"){
+            return Err("WF2 export requires a .wf2 path".into());
+        }
+        let path=Path::new(folder).join(file.replace('\\',"/"));
+        crate::wf2::save(&path,&self.labels,&self.names,&self.series,gzip)
     }
 
     fn structure_panel(&mut self,specification:&str)->Result<(),String>{

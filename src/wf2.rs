@@ -96,9 +96,121 @@ fn parse(b:&[u8],page_name:Option<&str>)->Result<Imported,String>{
     if !skipped.is_empty(){eprintln!("WF2 non-series objects not imported: {}",skipped.join(", "));}
     Ok(Imported{labels,columns,panel:None,alpha:Vec::new()})
 }
+
+/// Export a single, regular numeric page in the subset understood by this
+/// reader. This is an independent data interchange implementation, not a
+/// claim that EViews can restore all metadata or open the generated files.
+pub fn save(path:&Path,obs:&[String],names:&[String],series:&crate::arithmetic::Series,gzip:bool)->Result<(),String>{
+    use std::io::Write;
+    use serde_json::json;
+    let n=obs.len();
+    if n==0 || n>1_000_000 || names.is_empty() || names.len()>4096 ||
+        n.checked_mul(names.len()).is_none_or(|v|v>MAX_CELLS){
+        return Err("invalid WF2 export size".into());
+    }
+
+    let frequency=if obs.iter().enumerate().all(|(i,l)|l==&(i+1).to_string()){
+        json!({"value":"U","start":1})
+    }else{
+        let first=&obs[0];
+        let code=match first.as_bytes().get(4){
+            None if first.len()==4=>"A",
+            Some(b'q')=>"Q",
+            Some(b'm')=>"M",
+            _=>return Err("WF2 export requires regular annual, quarterly, monthly or sequential undated labels".into()),
+        };
+        let (start,_)=crate::periods::days(first).ok_or("invalid WF2 export start date")?;
+        let iso=format!("{:04}-{:02}-{:02}",start/10000,(start/100)%100,start%100);
+        json!({"value":code,"start":iso})
+    };
+    // Verify the reader will recover every observation label exactly.
+    if labels(&json!({"frequency":&frequency}),n)?.as_slice()!=obs {
+        return Err("WF2 export cannot preserve irregular or unsupported observation labels".into());
+    }
+    let mut seen=HashSet::new();
+    let mut bytes=Vec::new();
+    bytes.extend_from_slice(b"{\"_pages\":[{\"_name\":\"Workfile\",\"range\":");
+    bytes.extend_from_slice(n.to_string().as_bytes());
+    bytes.extend_from_slice(b",\"frequency\":");
+    serde_json::to_writer(&mut bytes,&frequency).map_err(|e|e.to_string())?;
+    bytes.extend_from_slice(b",\"_objects\":[");
+    for (i,name) in names.iter().enumerate(){
+        if name=="c" || name.is_empty() || !name.as_bytes()[0].is_ascii_alphabetic() ||
+            !name.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'_') ||
+            !seen.insert(name.to_ascii_lowercase()){
+            return Err(format!("unsupported or duplicate WF2 export series: {name}"));
+        }
+        let values=series.get(name).ok_or("missing WF2 export series")?;
+        if values.len()!=n || values.iter().any(|v|v.is_infinite()){
+            return Err(format!("invalid WF2 export values for {name}"));
+        }
+        if i>0{bytes.push(b',');}
+        // serde_json represents NaN as null; the reader restores missing values.
+        serde_json::to_writer(&mut bytes,&json!({"_name":name,"_basetype":"series","seriesType":"numeric","data":values}))
+            .map_err(|e|format!("cannot encode WF2: {e}"))?;
+        if bytes.len()>MAX_BYTES{return Err("WF2 export exceeds decoded size limit".into());}
+    }
+    bytes.extend_from_slice(b"]}]}");
+    if bytes.len()>MAX_BYTES{return Err("WF2 export exceeds decoded size limit".into());}
+
+    let mut output=std::fs::OpenOptions::new().write(true).create_new(true).open(path)
+        .map_err(|e|format!("cannot create WF2 (existing files are not overwritten): {e}"))?;
+    let result=if gzip{
+        let mut writer=flate2::write::GzEncoder::new(output,flate2::Compression::default());
+        writer.write_all(&bytes).and_then(|_|writer.finish()).and_then(|mut file|file.flush())
+    }else{
+        output.write_all(&bytes).and_then(|_|output.flush())
+    };
+    if let Err(e)=result{
+        let _=std::fs::remove_file(path);
+        return Err(format!("WF2 write failed: {e}"));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests{
     use super::*;
+
+    #[test]
+    fn export_roundtrip_preserves_numeric_data_and_calendar(){
+        let dir=std::env::temp_dir().join(format!("rustviews-wf2-export-{}",std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let result=(||->Result<(),String>{
+            for (i,create) in ["wfcreate u 4","wfcreate a 2024 2027","wfcreate q 2024q3 2025q2","wfcreate m 2024m11 2025m2"].iter().enumerate(){
+                for (j,option) in ["wfsave(type=wf2)","wfsave(type=wf2,gzip)"].iter().enumerate(){
+                    let name=format!("roundtrip-{i}-{j}.wf2");
+                    let save=format!("{option} {name}");
+                    let commands=vec![(*create).to_string(),"series x=@trend".into(),"series missing".into(),save.clone()];
+                    let before=crate::execute(&commands,dir.to_str().unwrap())?;
+                    let reopened=crate::execute(&[format!("wfopen {name}")],dir.to_str().unwrap())?;
+                    assert_eq!(before,reopened);
+                    let imported=open(&dir.join(&name),Some("Workfile"))?;
+                    let expected=match i{
+                        0=>vec!["1","2","3","4"],
+                        1=>vec!["2024","2025","2026","2027"],
+                        2=>vec!["2024q3","2024q4","2025q1","2025q2"],
+                        _=>vec!["2024m11","2024m12","2025m1","2025m2"],
+                    };
+                    assert_eq!(imported.labels,expected);
+                    assert!(imported.columns[1].1.iter().all(|v|v.is_nan()));
+                    assert_eq!(std::fs::read(dir.join(&name)).unwrap().starts_with(&[0x1f,0x8b]),j==1);
+                    assert!(crate::execute(&commands,dir.to_str().unwrap()).is_err());
+                }
+            }
+            let mut series=crate::arithmetic::Series::new();
+            series.insert("x".into(),vec![1.0,2.0]);
+            let path=dir.join("irregular.wf2");
+            assert!(save(&path,&["2024q1".into(),"2024q3".into()],&["x".into()],&series,false).is_err());
+            assert!(!path.exists());
+            series.insert("x".into(),vec![f64::INFINITY,2.0]);
+            assert!(save(&path,&["1".into(),"2".into()],&["x".into()],&series,false).is_err());
+            assert!(!path.exists());
+            Ok(())
+        })();
+        std::fs::remove_dir_all(dir).unwrap();
+        result.unwrap();
+    }
     const JSON:&str=r#"{"_pages":[{"_name":"Macro","range":4,"frequency":{"value":"Q","start":"2024-07-01"},"_objects":[{"_name":"C","_basetype":"coef"},{"_name":"GDP","_basetype":"series","seriesType":"numeric","data":[1,2,null,"NA"]},{"_name":"X","_type":"series_double","data":[1.5,2.5,3.5,4.5]}]}]}"#;
     #[test]
     fn numeric_series_and_dates(){
