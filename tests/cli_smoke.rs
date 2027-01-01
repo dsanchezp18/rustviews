@@ -1,0 +1,21 @@
+use std::process::Command;
+
+#[test]
+fn full_econometrics_example_runs_from_cli() {
+    let root=env!("CARGO_MANIFEST_DIR");
+    let output=Command::new(env!("CARGO_BIN_EXE_rustviews")).args(["run","examples/econometrics.prg"]).current_dir(root).output().unwrap();
+    assert!(output.status.success(),"{}",String::from_utf8_lossy(&output.stderr));
+    let report=String::from_utf8(output.stdout).unwrap();
+    for expected in ["White HC1","sargan_p_value,","first_stage,","ADF unit-root statistic","Hobijn automatic","stationary Gaussian likelihood","SARIMA(0,0,0)(0,1,0)[4]","recursive forecasts","forecast error variance decomposition","Granger exclusion F tests","residual-bootstrap percentile intervals"]{
+        assert!(report.contains(expected),"missing {expected}");
+    }
+}
+
+#[test]
+fn help_and_version_work() {
+    for (arg,expected) in [("--help","Usage:"),("--version","rustviews"),("--licenses","statsmodels")]{
+        let result=Command::new(env!("CARGO_BIN_EXE_rustviews")).arg(arg).output().unwrap();
+        assert!(result.status.success());
+        assert!(String::from_utf8(result.stdout).unwrap().contains(expected));
+    }
+}

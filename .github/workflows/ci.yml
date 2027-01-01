@@ -1,7 +1,7 @@
 name: Rust build and smoke tests
 on:
   push:
-    branches: [main]
+    branches: [main, "integration/**"]
   pull_request:
   workflow_dispatch:
 
@@ -33,10 +33,16 @@ jobs:
           grep -F 'observations: 3' results.txt
           cargo +stable run --locked --release -- tidy examples/verbs.prg > translated.R
           grep -F 'lm(' translated.R
+          cargo +stable run --locked --release -- run examples/econometrics.prg > econometrics.txt
+          grep -F 'residual-bootstrap percentile intervals' econometrics.txt
       - uses: actions/upload-artifact@v4
         with:
           name: rustviews-${{ matrix.os }}
           path: |
             target/release/rustviews
             target/release/rustviews.exe
+            LICENSE
+            THIRD_PARTY_STATS.md
+            README.md
+            examples/
           if-no-files-found: error
