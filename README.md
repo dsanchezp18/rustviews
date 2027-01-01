@@ -99,7 +99,7 @@ equation eq.ls price c sqft baths bedrms
 
 Validated against the real [hexView example workfile](https://github.com/cran/hexView/blob/master/inst/files/data4-1.wf1) and the independent [gretl reference dataset](https://github.com/gretl-project/gretl/blob/master/share/data/ramanathan/data4-1.gdt): all 56 data values and 14 missing residuals matched; the four regression coefficients matched NumPy least squares. Repeat the external comparison with `python tests/reference/check_legacy_wf1.py data4-1.wf1 data4-1.gdt` after building the release executable. The bundled Rust unit tests generate synthetic binary inputs to test calendar rollover, date samples, regression and malformed or truncated input, without redistributing the external data.
 
-The implementation follows the published [legacy layout investigation by Allin Cottrell](https://users.wfu.edu/cottrell/eviews_format/). **Not** a general WF1 reader: EViews File V01, compressed numeric records, nonnumeric objects, saved samples, panel structure, simultaneous multi-page workspaces, equations, labels and other metadata are not imported. Unsupported object types or inconsistent records fail explicitly by default. Use `wfopen(dataonly) input.wf1` to explicitly skip non-series objects and report their names/types; invalid or compressed numeric records are still rejected. The input limit is 128 MiB, 1 million observations, 4096 directory records and 10 million observation-record cells. WF1 writing is not implemented. For V01 or other unsupported files, export CSV and recreate the dates or panel structure explicitly. See experimental WF2 support below. The tidyverse translator still supports CSV only.
+The implementation follows the published [legacy layout investigation by Allin Cottrell](https://users.wfu.edu/cottrell/eviews_format/). **Not** a general WF1 reader: EViews File V01, compressed numeric records, nonnumeric objects, saved samples, arbitrary panel structure, simultaneous multi-page workspaces, equations, labels and other metadata are not imported. Unsupported object types or inconsistent records fail explicitly by default. Use `wfopen(dataonly) input.wf1` to explicitly skip non-series objects and report their names/types; invalid or compressed numeric records are still rejected. The input limit is 128 MiB, 1 million observations, 4096 directory records and 10 million observation-record cells. WF1 writing is not implemented. For V01 or other unsupported files, export CSV and recreate the dates or panel structure explicitly. See experimental WF2 support below. The tidyverse translator still supports CSV only.
 
 
 ## Experimental WF2 JSON workfile import
@@ -179,7 +179,7 @@ Use `wfopen(dataonly,undated,page=3) file.wf1` for raw row extraction without
 generating date labels. Conventional CROSSID/DATEID panels are detected and
 receive row-number labels in data-only mode. Other panel structures may not
 be detected; use undated extraction and recreate the panel explicitly.
-Saved samples, alpha columns, page names, and panel metadata are not restored.
+Saved samples, alpha columns, page names, and arbitrary panel metadata are not restored. Explicit numeric panel reconstruction is described below.
 
 Tested against the four EViews [workfile tutorial](https://www.eviews.com/Learning/workfiles.html)
 files from the Workfiles.zip archive. The files have 1, 3, 4 and 7 pages,
@@ -188,3 +188,24 @@ respectively; every page's numeric series can be extracted. Run
 to reproduce the page dimension, date/row-label, and selection checks.
 No external numeric reference is used in these checks, and the source files
 are not redistributed.
+
+
+### Restore conventional numeric panels from WF1
+
+Use `wfopen(dataonly,panel,page=3) file.wf1` for pages with numeric
+CROSSID and DATEID series and an annual, quarterly, or monthly frequency.
+DATEID is interpreted as an [EViews date number](https://help.eviews.com/content/dataapp-Dates.html),
+a zero-based Gregorian calendar day starting at 0001-01-01. RustViews
+keeps the original DATEID, adds `rv_period` as a consecutive calendar
+period index, and structures the panel automatically. Existing
+`rv_period` objects, misaligned or missing dates, duplicate unit-period
+keys, and unsupported frequencies are explicit errors. Lags and differences
+preserve gaps and cannot cross units. Observation labels remain raw row
+numbers, not misleading consecutive dates.
+
+The official Results_a.wf1 tutorial panel (page 3, 100 cross-sections,
+252 quarters per cross-section) has been checked with all 25,200 IDs and
+calendar periods and 75,600 lag/lead/difference values against Python's
+Gregorian calendar. Run the tutorial-page reference script above to
+reproduce. This option reconstructs numeric panel keys only; it does not
+restore arbitrary alpha IDs, saved samples, or fitted equations.
