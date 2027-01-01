@@ -56,7 +56,8 @@ fn parse_with_options(b: &[u8],data_only:bool) -> Result<Imported,String> {
     if b.starts_with(b"EViews File V01") {
         return Err("newer EViews WF1 (V01) is not yet supported; export CSV or supply a legacy MicroTSP workfile".into());
     }
-    if !b.starts_with(b"New MicroTSP Workfile\0\0\0") {
+    // Real MicroTSP exports may populate the two bytes after the NUL.
+    if !b.starts_with(b"New MicroTSP Workfile\0") {
         return Err("not a recognized legacy EViews WF1 file".into());
     }
     let n=u32at(b,140)?;
@@ -80,8 +81,10 @@ fn parse_with_options(b: &[u8],data_only:bool) -> Result<Imported,String> {
         let p=base+70*i;
         let raw=bytes::<32>(b,p+22)?;
         let split=raw.iter().position(|v|*v==0).unwrap_or(raw.len());
+        // Treat the fixed-width directory name as a C string: actual files
+        // sometimes store flags in the unused bytes after its terminator.
         let name=std::str::from_utf8(&raw[..split]).map_err(|_|"invalid WF1 series name")?.to_ascii_lowercase();
-        if name.is_empty() || !name.as_bytes()[0].is_ascii_alphabetic() || !name.bytes().all(|c|c.is_ascii_alphanumeric()||c==b'_') || raw[split..].iter().any(|x|*x!=0) || !seen.insert(name.clone()) {
+        if name.is_empty() || !name.as_bytes()[0].is_ascii_alphabetic() || !name.bytes().all(|c|c.is_ascii_alphanumeric()||c==b'_') || !seen.insert(name.clone()) {
             return Err(format!("invalid or duplicate WF1 object name: {name}"));
         }
         let kind=u16at(b,p+62)?;
@@ -159,6 +162,20 @@ mod tests {
         assert_eq!(f.columns[0].0,"x");
         assert!(f.columns[0].1[2].is_nan());
         assert_eq!(f.columns[1].1,[3.,5.,7.,9.]);
+    }
+    #[test]
+    fn accepts_real_world_nonzero_header_and_name_padding(){
+        let mut b=fixture(1,1997,1);
+        b[22..24].copy_from_slice(&[0xf7,0x01]);
+        // CPU-style directory name with trailing flag after the terminator.
+        b[222]=1;
+        let f=parse(&b).unwrap();
+        assert_eq!(f.labels[0],"1997");
+        assert_eq!(f.columns[0].0,"x");
+        assert_eq!(f.columns[0].1[0],1.0);
+        // Terminator itself must still be present in the file signature.
+        b[21]=b'!';
+        assert!(parse(&b).is_err());
     }
     #[test]
     fn dated_labels_roll_over(){
