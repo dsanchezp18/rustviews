@@ -27,3 +27,11 @@ fn panel_example_runs_end_to_end(){
  let output=String::from_utf8(out.stdout).unwrap();
  for marker in ["pooled OLS","unit fixed effects","two-way cluster CR1","balanced random effects","lag_x"]{assert!(output.contains(marker),"missing {marker}");}
 }
+
+#[test]
+fn gmm_example_runs_end_to_end(){
+ let out=Command::new(env!("CARGO_BIN_EXE_rustviews")).args(["run","examples/gmm.prg"]).current_dir(env!("CARGO_MANIFEST_DIR")).output().unwrap();
+ assert!(out.status.success(),"{}",String::from_utf8_lossy(&out.stderr));
+ let output=String::from_utf8(out.stdout).unwrap();
+ for marker in ["GMM","hansen_j,","Anderson-Rubin HC0 test","rank_minimum_distance,","Dynamic panel difference GMM","serial-correlation moment tests"]{assert!(output.contains(marker),"missing {marker}");}
+}

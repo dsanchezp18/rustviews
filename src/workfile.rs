@@ -39,8 +39,8 @@ impl Workfile {
         let rest = rest.trim();
         let lower = keyword.to_ascii_lowercase();
 
-        if lower=="tsls"||lower.starts_with("tsls(") {return self.two_stage_least_squares("untitled",rest,iv_covariance(&lower)?,None);}
-        if let Some((name,method))=lower.split_once('.') {if method=="tsls"||method.starts_with("tsls("){return self.two_stage_least_squares(name,rest,iv_covariance(method)?,None);}}
+        if lower=="tsls"||lower.starts_with("tsls(") {return self.two_stage_least_squares("untitled",rest,iv_covariance(&lower)?,None,None);}
+        if let Some((name,method))=lower.split_once('.') {if method=="tsls"||method.starts_with("tsls("){return self.two_stage_least_squares(name,rest,iv_covariance(method)?,None,None);}}
         // Options have no embedded whitespace in this subset.
         if lower.starts_with("ls(") {
             return self.dispatch_ls("",rest,&lower);
@@ -79,12 +79,18 @@ impl Workfile {
         }
         if lower.starts_with("uroot(") { return self.unit_root(rest, &lower); }
         match lower.as_str() {
-            "ivtest"=>{let (null,terms)=rest.split_once(char::is_whitespace).ok_or("expected ivtest BETA y exogenous endogenous @ instruments")?;let null=null.parse::<f64>().map_err(|_|"invalid IV null coefficient")?;self.two_stage_least_squares("untitled",terms,regression::Covariance::Ordinary,Some(null))},
+            "ivrank"=>self.two_stage_least_squares("untitled",rest,regression::Covariance::Ordinary,Some(Vec::new()),None),
+            "ivtest"=>{let (null,terms)=rest.split_once(char::is_whitespace).ok_or("expected ivtest BETA y exogenous endogenous @ instruments")?;let null=null.split(',').map(|v|v.parse::<f64>().map_err(|_|"invalid IV null coefficient")).collect::<Result<Vec<_>,_>>()?;self.two_stage_least_squares("untitled",terms,regression::Covariance::Ordinary,Some(null),None)},
+            "gmm"=>self.two_stage_least_squares("untitled",rest,regression::Covariance::Ordinary,None,Some(2)),
+            "gmm(steps=1)"=>self.two_stage_least_squares("untitled",rest,regression::Covariance::Ordinary,None,Some(1)),
+            "gmm(steps=2)"=>self.two_stage_least_squares("untitled",rest,regression::Covariance::Ordinary,None,Some(2)),
+            "dpd"=>self.dynamic_panel(rest),
             "ls" => self.least_squares("", rest),
             "equation" => match rest.split_once(char::is_whitespace) {
                 Some((declared, terms)) => {
                     let (name, method) = declared.split_once('.').unwrap_or((declared, ""));
-                    if method.eq_ignore_ascii_case("tsls") || method.to_ascii_lowercase().starts_with("tsls(") { self.two_stage_least_squares(name, terms, iv_covariance(&method.to_ascii_lowercase())?,None) }
+                    if method.eq_ignore_ascii_case("tsls") || method.to_ascii_lowercase().starts_with("tsls(") { self.two_stage_least_squares(name, terms, iv_covariance(&method.to_ascii_lowercase())?,None,None) }
+                    else if matches!(method.to_ascii_lowercase().as_str(),"gmm"|"gmm(steps=1)"|"gmm(steps=2)"){self.two_stage_least_squares(name,terms,regression::Covariance::Ordinary,None,Some(if method.eq_ignore_ascii_case("gmm(steps=1)"){1}else{2}))}
                     else { self.dispatch_ls(name,terms,&method.to_ascii_lowercase()) }
                 }
                 // a declaration without an estimate has nothing to do yet
@@ -188,6 +194,22 @@ impl Workfile {
             return self.panel_regression(&command);
         }
         self.least_squares_cov(name,specification,regression::Covariance::parse(method)?)
+    }
+
+    fn dynamic_panel(&mut self,specification:&str)->Result<(),String>{
+        let words:Vec<String>=specification.split_whitespace().map(str::to_ascii_lowercase).collect();
+        let at=words.iter().position(|v|v=="@").ok_or("expected dpd y [strictly-exogenous x...] @ id time [lags=2:4] [steps=1|2]")?;
+        if at==0||words.len()<at+3{return Err("DPD requires y and numeric id/time series".into());}
+        let (mut lo,mut hi,mut steps)=(2,4,2);let (mut lag_set,mut steps_set)=(false,false);
+        for option in &words[at+3..]{
+            if let Some(range)=option.strip_prefix("lags=").filter(|_|!lag_set){let (a,b)=range.split_once(':').ok_or("expected lags=MIN:MAX")?;lo=a.parse().map_err(|_|"invalid minimum lag")?;hi=b.parse().map_err(|_|"invalid maximum lag")?;lag_set=true;}
+            else if let Some(value)=option.strip_prefix("steps=").filter(|_|!steps_set){steps=value.parse().map_err(|_|"invalid GMM step count")?;steps_set=true;}
+            else{return Err(format!("unsupported DPD option: {option}"));}
+        }
+        let col=|name:&str|self.series.get(name).ok_or_else(||format!("unknown DPD series: {name}"));
+        let y=col(&words[0])?;let controls:Vec<Vec<f64>>=words[1..at].iter().map(|v|col(v).cloned()).collect::<Result<_,_>>()?;
+        let id=col(&words[at+1])?;let time=col(&words[at+2])?;
+        self.report.push_str(&crate::dpd::estimate(y,&controls,&words[..at],id,time,&self.sample,lo,hi,steps)?);Ok(())
     }
 
     fn panel_regression(&mut self,specification:&str)->Result<(),String>{
@@ -368,7 +390,7 @@ impl Workfile {
         Ok(())
     }
 
-    fn two_stage_least_squares(&mut self, name: &str, specification: &str, covariance: regression::Covariance, ar_null:Option<f64>) -> Result<(),String> {
+    fn two_stage_least_squares(&mut self, name: &str, specification: &str, covariance: regression::Covariance, ar_null:Option<Vec<f64>>, gmm_steps:Option<usize>) -> Result<(),String> {
         if self.panel.is_some(){return Err("this estimator does not yet support structured panels".into());}
         if self.length == 0 {return Err("no data has been loaded".into());}
         let words:Vec<&str>=specification.split_whitespace().collect();
@@ -389,7 +411,8 @@ impl Workfile {
         let rows:Vec<usize>=(0..self.length).filter(|&t|self.sample[t]&&y[t].is_finite()&&x.iter().chain(&z).all(|c|c[t].is_finite())).collect();
         let select=|v:&Vec<f64>|rows.iter().map(|&t|v[t]).collect::<Vec<_>>();
         let y=select(&y);let x:Vec<Vec<f64>>=x.iter().map(select).collect();let z:Vec<Vec<f64>>=z.iter().map(select).collect();
-        if let Some(null)=ar_null {self.report.push_str(&crate::instrumental::anderson_rubin(&y,&x,&z,regressors,&instruments,null)?);return Ok(());}
+        if let Some(null)=ar_null {let report=if null.is_empty(){crate::instrumental::rank_two(&x,&z,regressors,&instruments)?}else{crate::instrumental::anderson_rubin(&y,&x,&z,regressors,&instruments,&null)?};self.report.push_str(&report);return Ok(());}
+        if let Some(steps)=gmm_steps{let groups:Vec<Vec<usize>>=(0..y.len()).map(|i|vec![i]).collect();self.report.push_str(&crate::gmm::report(&format!("GMM {name}"),regressors,&y,&x,&z,&groups,steps)?);return Ok(());}
         let (fit,sargan)=crate::instrumental::fit(&y,&x,&z,covariance)?;
         let mut report=format!("equation {name}: {dependent} by two-stage least squares{}\nobservations: {}\nvariable,coefficient,std_error,t_statistic\n",covariance.label(),y.len());
         for ((term,b),se) in regressors.iter().zip(&fit.coefficients).zip(&fit.std_errors){report.push_str(&format!("{term},{b},{se},{}\n",b/se));}
