@@ -10,7 +10,7 @@ fn main() -> ExitCode {
         println!("rustviews {}",env!("CARGO_PKG_VERSION"));return ExitCode::SUCCESS;
     }
     if matches!(args.as_slice(), [arg] if arg == "--licenses") {
-        print!("{}", include_str!("../THIRD_PARTY_STATS.md"));
+        print!("{}\n{}", include_str!("../THIRD_PARTY_STATS.md"),include_str!("../THIRD_PARTY_DEPENDENCIES.md"));
         return ExitCode::SUCCESS;
     }
     if args.first().is_some_and(|command| command == "ui") {

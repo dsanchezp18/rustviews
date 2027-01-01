@@ -35,3 +35,12 @@ fn gmm_example_runs_end_to_end(){
  let output=String::from_utf8(out.stdout).unwrap();
  for marker in ["GMM","hansen_j,","Anderson-Rubin HC0 test","rank_minimum_distance,","Dynamic panel difference GMM","serial-correlation moment tests"]{assert!(output.contains(marker),"missing {marker}");}
 }
+
+#[test]
+fn wf2_and_workfile_objects_example_runs(){
+ let out=Command::new(env!("CARGO_BIN_EXE_rustviews")).args(["run","examples/workfiles.prg"]).current_dir(env!("CARGO_MANIFEST_DIR")).output().unwrap();
+ assert!(out.status.success(),"{}",String::from_utf8_lossy(&out.stderr));
+ let report=String::from_utf8(out.stdout).unwrap();
+ assert!(report.contains("observations: 6"));
+ assert!(report.contains("gdp,investment,original_gdp"));
+}

@@ -1,0 +1,15 @@
+{
+  "_pages": [
+    {
+      "_name": "Macro",
+      "range": 8,
+      "frequency": {"value": "Q", "start": "2024-01-01"},
+      "_objects": [
+        {"_name": "GDP", "_basetype": "series", "seriesType": "numeric",
+         "data": [100, 102, 104, 107, 110, 114, 113, 117]},
+        {"_name": "Investment", "_basetype": "series", "seriesType": "numeric",
+         "data": [20, 22, 21, null, 24, 26, 25, 28]}
+      ]
+    }
+  ]
+}
