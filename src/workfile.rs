@@ -17,6 +17,7 @@ struct Workfile {
     sample: Vec<bool>,
     report: String,
     var_models: std::collections::HashMap<String, crate::var_model::Model>,
+    panel: Option<(String,String,arithmetic::PanelIndex)>,
 }
 
 /// Execute expanded commands and return the equation results, then every series
@@ -38,15 +39,15 @@ impl Workfile {
         let rest = rest.trim();
         let lower = keyword.to_ascii_lowercase();
 
-        if lower=="tsls"||lower.starts_with("tsls(") {return self.two_stage_least_squares("untitled",rest,iv_covariance(&lower)?);}
-        if let Some((name,method))=lower.split_once('.') {if method=="tsls"||method.starts_with("tsls("){return self.two_stage_least_squares(name,rest,iv_covariance(method)?);}}
+        if lower=="tsls"||lower.starts_with("tsls(") {return self.two_stage_least_squares("untitled",rest,iv_covariance(&lower)?,None);}
+        if let Some((name,method))=lower.split_once('.') {if method=="tsls"||method.starts_with("tsls("){return self.two_stage_least_squares(name,rest,iv_covariance(method)?,None);}}
         // Options have no embedded whitespace in this subset.
         if lower.starts_with("ls(") {
-            return self.least_squares_cov("", rest, regression::Covariance::parse(&lower)?);
+            return self.dispatch_ls("",rest,&lower);
         }
         if let Some((name, method)) = lower.split_once('.') {
             if method.starts_with("ls(") {
-                return self.least_squares_cov(name, rest, regression::Covariance::parse(method)?);
+                return self.dispatch_ls(name,rest,method);
             }
         }
         if let Some((name,"irfboot"))=lower.split_once('.'){
@@ -78,31 +79,33 @@ impl Workfile {
         }
         if lower.starts_with("uroot(") { return self.unit_root(rest, &lower); }
         match lower.as_str() {
+            "ivtest"=>{let (null,terms)=rest.split_once(char::is_whitespace).ok_or("expected ivtest BETA y exogenous endogenous @ instruments")?;let null=null.parse::<f64>().map_err(|_|"invalid IV null coefficient")?;self.two_stage_least_squares("untitled",terms,regression::Covariance::Ordinary,Some(null))},
             "ls" => self.least_squares("", rest),
             "equation" => match rest.split_once(char::is_whitespace) {
                 Some((declared, terms)) => {
                     let (name, method) = declared.split_once('.').unwrap_or((declared, ""));
-                    if method.eq_ignore_ascii_case("tsls") || method.to_ascii_lowercase().starts_with("tsls(") { self.two_stage_least_squares(name, terms, iv_covariance(&method.to_ascii_lowercase())?) }
-                    else { self.least_squares_cov(name, terms, regression::Covariance::parse(&method.to_ascii_lowercase())?) }
+                    if method.eq_ignore_ascii_case("tsls") || method.to_ascii_lowercase().starts_with("tsls(") { self.two_stage_least_squares(name, terms, iv_covariance(&method.to_ascii_lowercase())?,None) }
+                    else { self.dispatch_ls(name,terms,&method.to_ascii_lowercase()) }
                 }
                 // a declaration without an estimate has nothing to do yet
                 None if !rest.contains('.') => Ok(()),
                 None => Err("equation needs a dependent variable".into()),
             },
+            "pagestruct"=>self.structure_panel(rest),
             "wfcreate" => {
-                // Minimal undated, non-panel workfile: wfcreate u N.
-                let words: Vec<&str> = rest.split_whitespace().collect();
-                let [frequency, count] = words.as_slice() else {
-                    return Err("expected wfcreate u <number of observations>".into());
+                let words:Vec<&str>=rest.split_whitespace().collect();
+                let labels=match words.as_slice(){
+                    [frequency,count] if frequency.eq_ignore_ascii_case("u")=>{
+                        let n:usize=count.parse().ok().filter(|n|(1..=1_000_000).contains(n)).ok_or("workfile size must be an integer from 1 to 1000000")?;
+                        (1..=n).map(|n|n.to_string()).collect()
+                    }
+                    [frequency,first,last]=>periods::range(frequency,first,last)?,
+                    _=>return Err("expected wfcreate u N or wfcreate a|q|m FIRST LAST".into()),
                 };
-                if !frequency.eq_ignore_ascii_case("u") {
-                    return Err("only undated workfile creation (wfcreate u N) is supported".into());
-                }
-                let length: usize = count.parse().ok().filter(|n| (1..=1_000_000).contains(n))
-                    .ok_or("workfile size must be an integer from 1 to 1000000")?;
+                let length=labels.len();
                 *self = Workfile {
                     length,
-                    labels: (1..=length).map(|n| n.to_string()).collect(),
+                    labels,
                     sample: vec![true; length],
                     report: std::mem::take(&mut self.report),
                     ..Workfile::default()
@@ -125,13 +128,14 @@ impl Workfile {
                 let (name, mut values) = match rest.split_once('=') {
                     Some((name, expression)) => (
                         name.trim(),
-                        arithmetic::evaluate_series(expression, &self.series, self.length)?,
+                        arithmetic::evaluate_series(expression, &self.series, self.length,self.panel.as_ref().map(|p|&p.2))?,
                     ),
                     None => (rest, vec![f64::NAN; self.length]),
                 };
                 if name.is_empty() || !name.chars().all(|c| c.is_alphanumeric() || c == '_') {
                     return Err("unsupported series name".into());
                 }
+                if self.panel.as_ref().is_some_and(|(id,time,_)|name.eq_ignore_ascii_case(id)||name.eq_ignore_ascii_case(time)){return Err("cannot modify structured panel identifiers; reload the workfile first".into());}
                 // outside the sample a series keeps what it had
                 let previous = self.series.get(&name.to_ascii_lowercase());
                 for (t, value) in values.iter_mut().enumerate() {
@@ -144,6 +148,7 @@ impl Workfile {
             }
             "smpl" => self.set_sample(rest),
             "var" => self.vector_autoregression(rest),
+            "panel" => self.panel_regression(rest),
             "arima" => self.arima(rest),
             "stats" => self.describe(rest, false),
             "cor" => self.describe(rest, true),
@@ -151,7 +156,63 @@ impl Workfile {
         }
     }
 
+    fn structure_panel(&mut self,specification:&str)->Result<(),String>{
+        let words:Vec<String>=specification.split_whitespace().map(str::to_ascii_lowercase).collect();
+        let [date,id]=words.as_slice() else{return Err("supported panel structure: pagestruct @date(time) id".into());};
+        let time=date.strip_prefix("@date(").and_then(|v|v.strip_suffix(')')).ok_or("supported panel structure: pagestruct @date(time) id")?;
+        let ids=self.series.get(id).ok_or("unknown numeric panel ID")?;let times=self.series.get(time).ok_or("unknown numeric panel time")?;
+        let index=arithmetic::PanelIndex::new(ids,times)?;self.panel=Some((id.clone(),time.into(),index));self.var_models.clear();Ok(())
+    }
+
+    fn dispatch_ls(&mut self,name:&str,specification:&str,method:&str)->Result<(),String>{
+        if let Some((id,time,_))=&self.panel{
+            let (mut mode,mut two,mut cluster)=("pooled",false,"");
+            if method!="ls"{
+                let opts=method.strip_prefix("ls(").and_then(|s|s.strip_suffix(')')).ok_or("unsupported panel LS method")?;
+                let mut has_cx=false;
+                for opt in opts.split(','){match opt{
+                    "cx=f" if !has_cx=>{mode="fe";has_cx=true;},
+                    "cx=r" if !has_cx=>{mode="re";has_cx=true;},
+                    "per=f" if !two=>two=true,
+                    "cov=cxcluster"|"cov=perwhite" if cluster.is_empty()=>cluster="(cluster)",
+                    "cov=percluster"|"cov=cxwhite" if cluster.is_empty()=>cluster="(periodcluster)",
+                    "cov=bothcluster" if cluster.is_empty()=>cluster="(bothcluster)",
+                    _=>return Err(format!("unsupported panel LS option: {opt}")),
+                }}
+            }
+            if two&&mode!="fe"{return Err("per=f currently requires cx=f".into());}
+            if mode=="fe"&&!two&&matches!(cluster,"(periodcluster)"|"(bothcluster)"){return Err("period or two-way clustering with unit-only fixed effects is not implemented via this alias".into());}
+            let mut terms=specification.split_whitespace().map(String::from).collect::<Vec<_>>();
+            if mode=="fe"{terms.retain(|term|!term.eq_ignore_ascii_case("c"));}
+            let command=format!("{mode}{} {} @ {id}{}",cluster,terms.join(" "),if two||mode=="re"||mode=="pooled"{format!(" {time}")}else{String::new()});
+            return self.panel_regression(&command);
+        }
+        self.least_squares_cov(name,specification,regression::Covariance::parse(method)?)
+    }
+
+    fn panel_regression(&mut self,specification:&str)->Result<(),String>{
+        let words:Vec<String>=specification.split_whitespace().map(str::to_ascii_lowercase).collect();
+        let at=words.iter().position(|v|v=="@").ok_or("expected panel fe|pooled|re[(cluster)] y x... @ id [time]")?;
+        if at<3||!(1..=2).contains(&(words.len()-at-1)){return Err("expected panel estimator y x... @ id [time]".into());}
+        let raw=&words[0];let (method,cluster)=if let Some(v)=raw.strip_suffix("(cluster)"){(v,crate::panel::Cluster::Unit)}else if let Some(v)=raw.strip_suffix("(periodcluster)"){(v,crate::panel::Cluster::Period)}else if let Some(v)=raw.strip_suffix("(bothcluster)"){(v,crate::panel::Cluster::Both)}else{(raw.as_str(),crate::panel::Cluster::None)};
+        if !matches!(method,"fe"|"pooled"|"re"){return Err("panel estimator must be fe, pooled or re".into());}
+        let terms=&words[2..at];let col=|term:&str|->Result<Vec<f64>,String>{
+            if term=="c"{return Ok(vec![1.0;self.length]);}
+            if !term.chars().all(|v|v.is_alphanumeric()||v=='_'){return Err("panel regressors must be named series (row-wise lag expressions are not panel-safe)".into());}
+            self.series.get(term).cloned().ok_or_else(||format!("unknown panel series: {term}"))
+        };
+        let y=col(&words[1])?;let x:Vec<Vec<f64>>=terms.iter().map(|t|col(t)).collect::<Result<_,_>>()?;
+        if words[at+1..].iter().any(|t|t=="c"){return Err("panel identifiers must be numeric series".into());}
+        let id=col(&words[at+1])?;let time=words.get(at+2).map(|v|col(v)).transpose()?;
+        let rows:Vec<usize>=(0..self.length).filter(|&i|self.sample[i]&&y[i].is_finite()&&id[i].is_finite()&&x.iter().all(|v|v[i].is_finite())&&time.as_ref().is_none_or(|v|v[i].is_finite())).collect();
+        let select=|v:&Vec<f64>|rows.iter().map(|&i|v[i]).collect::<Vec<_>>();
+        let x:Vec<Vec<f64>>=x.iter().map(select).collect();let time=time.as_ref().map(select);
+        self.report.push_str(&crate::panel::estimate(method,cluster,terms,&select(&y),&x,&select(&id),time.as_deref())?);
+        Ok(())
+    }
+
     fn arima(&mut self, specification:&str)->Result<(),String>{
+        if self.panel.is_some(){return Err("this estimator does not yet support structured panels".into());}
         if self.length==0{return Err("no data has been loaded".into());}
         let words:Vec<&str>=specification.split_whitespace().collect();
         let [name,p,d,q,options @ ..]=words.as_slice() else {return Err("expected arima SERIES p d q [constant|noconst] [method=css|method=ml] [seasonal=P,D,Q,S] [forecast=N]".into());};
@@ -167,6 +228,7 @@ impl Workfile {
     }
 
     fn vector_autoregression(&mut self, specification: &str) -> Result<(), String> {
+        if self.panel.is_some(){return Err("this estimator does not yet support structured panels".into());}
         let (declared, terms) = specification.split_once(char::is_whitespace).ok_or("expected var name.ls start end series...")?;
         let (name, method) = declared.split_once('.').ok_or("expected var name.ls")?;
         let constant = match method.to_ascii_lowercase().as_str() {
@@ -188,6 +250,7 @@ impl Workfile {
     }
 
     fn unit_root(&mut self, name: &str, method: &str) -> Result<(), String> {
+        if self.panel.is_some(){return Err("this estimator does not yet support structured panels".into());}
         if self.length == 0 { return Err("no data has been loaded".into()); }
         let name = name.trim().to_ascii_lowercase();
         let values = self.series.get(&name).ok_or_else(|| format!("unknown series: {name}"))?;
@@ -249,7 +312,7 @@ impl Workfile {
         };
 
         if let Some(condition) = condition {
-            let holds = arithmetic::evaluate_series(condition, &self.series, self.length)?;
+            let holds = arithmetic::evaluate_series(condition, &self.series, self.length,self.panel.as_ref().map(|p|&p.2))?;
             for (included, value) in sample.iter_mut().zip(holds) {
                 *included &= value.is_finite() && value != 0.0;
             }
@@ -305,7 +368,8 @@ impl Workfile {
         Ok(())
     }
 
-    fn two_stage_least_squares(&mut self, name: &str, specification: &str, covariance: regression::Covariance) -> Result<(),String> {
+    fn two_stage_least_squares(&mut self, name: &str, specification: &str, covariance: regression::Covariance, ar_null:Option<f64>) -> Result<(),String> {
+        if self.panel.is_some(){return Err("this estimator does not yet support structured panels".into());}
         if self.length == 0 {return Err("no data has been loaded".into());}
         let words:Vec<&str>=specification.split_whitespace().collect();
         let at=words.iter().position(|w|*w=="@").ok_or("tsls requires @ followed by instruments")?;
@@ -317,7 +381,7 @@ impl Workfile {
         if regressors.iter().any(|x|x=="c")&&!instruments.iter().any(|x|x=="c"){instruments.insert(0,"c".into());}
         let column=|term:&str, constant:bool| -> Result<Vec<f64>,String> {
             if constant && term=="c" {Ok(vec![1.0;self.length])}
-            else {arithmetic::evaluate_series(term,&self.series,self.length)}
+            else {arithmetic::evaluate_series(term,&self.series,self.length,self.panel.as_ref().map(|p|&p.2))}
         };
         let y=column(dependent,false)?;
         let x:Vec<Vec<f64>>=regressors.iter().map(|r|column(r,true)).collect::<Result<_,_>>()?;
@@ -325,12 +389,14 @@ impl Workfile {
         let rows:Vec<usize>=(0..self.length).filter(|&t|self.sample[t]&&y[t].is_finite()&&x.iter().chain(&z).all(|c|c[t].is_finite())).collect();
         let select=|v:&Vec<f64>|rows.iter().map(|&t|v[t]).collect::<Vec<_>>();
         let y=select(&y);let x:Vec<Vec<f64>>=x.iter().map(select).collect();let z:Vec<Vec<f64>>=z.iter().map(select).collect();
+        if let Some(null)=ar_null {self.report.push_str(&crate::instrumental::anderson_rubin(&y,&x,&z,regressors,&instruments,null)?);return Ok(());}
         let (fit,sargan)=crate::instrumental::fit(&y,&x,&z,covariance)?;
         let mut report=format!("equation {name}: {dependent} by two-stage least squares{}\nobservations: {}\nvariable,coefficient,std_error,t_statistic\n",covariance.label(),y.len());
         for ((term,b),se) in regressors.iter().zip(&fit.coefficients).zip(&fit.std_errors){report.push_str(&format!("{term},{b},{se},{}\n",b/se));}
         report.push_str(&format!("r_squared,{}\nse_of_regression,{}\n",fit.r_squared,fit.se_regression));
         if let Some(j)=sargan {let df=z.len()-x.len();report.push_str(&format!("sargan_statistic,{j}\nsargan_df,{df}\nsargan_p_value,{}\n",crate::distributions::chi_square_tail(j,df)));}
         report.push_str(&crate::instrumental::first_stages(&x,&z,regressors,&instruments)?);
+        report.push_str(&crate::instrumental::robust_first_stages(&x,&z,regressors,&instruments));
         report.push('\n');
         self.report.push_str(&report);
         Ok(())
@@ -338,7 +404,7 @@ impl Workfile {
 
     /// `ls y c x x(-1)`: rows with any missing value are left out.
     fn least_squares(&mut self, name: &str, specification: &str) -> Result<(), String> {
-        self.least_squares_cov(name, specification, regression::Covariance::Ordinary)
+        self.dispatch_ls(name,specification,"ls")
     }
 
     fn least_squares_cov(&mut self, name: &str, specification: &str, covariance: regression::Covariance) -> Result<(), String> {
@@ -361,7 +427,7 @@ impl Workfile {
             columns.push(if term.eq_ignore_ascii_case("c") {
                 vec![1.0; self.length]
             } else {
-                arithmetic::evaluate_series(term, &self.series, self.length)?
+                arithmetic::evaluate_series(term, &self.series, self.length,self.panel.as_ref().map(|p|&p.2))?
             });
         }
         let complete: Vec<usize> = (0..self.length)

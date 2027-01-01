@@ -43,6 +43,17 @@ pub fn days(text: &str) -> Option<(u32, u32)> {
     }
 }
 
+/// Generate exact annual, quarterly, or monthly observation labels.
+pub fn range(frequency:&str,first:&str,last:&str)->Result<Vec<String>,String>{
+    let frequency=frequency.to_ascii_lowercase();let per_year=match frequency.as_str(){"a"=>1,"q"=>4,"m"=>12,_=>return Err("supported frequencies are u, a, q and m".into())};
+    let parse=|text:&str|->Option<usize>{let text=text.to_ascii_lowercase();let (start,_)=days(&text)?;let year=(start/10000) as usize;let month=((start/100)%100) as usize;
+        match frequency.as_str(){"a" if text.len()==4=>Some(year),"q" if text.as_bytes().get(4)==Some(&b'q')=>Some(year*4+(month-1)/3),"m" if text.as_bytes().get(4)==Some(&b'm')||(text.len()==7&&text.as_bytes().get(4)==Some(&b'-'))=>Some(year*12+month-1),_=>None}
+    };
+    let first=parse(first).ok_or("start period must match workfile frequency")?;let last=parse(last).ok_or("end period must match workfile frequency")?;
+    if last<first||last-first>=1_000_000{return Err("invalid dated workfile bounds".into());}
+    Ok((first..=last).map(|period|{let year=period/per_year;let index=period%per_year+1;match frequency.as_str(){"a"=>format!("{year:04}"),"q"=>format!("{year:04}q{index}"),_=>format!("{year:04}m{index}")}}).collect())
+}
+
 fn month_days(year: u32, month: u32) -> u32 {
     match month {
         2 if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) => 29,

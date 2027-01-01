@@ -6,6 +6,21 @@ use std::collections::HashMap;
 
 pub type Series = HashMap<String, Vec<f64>>;
 
+/// Panel dates are integer period indices. Missing cells are not compressed.
+pub struct PanelIndex {keys:Vec<(u64,i64)>,rows:HashMap<(u64,i64),usize>}
+impl PanelIndex{
+    pub fn new(ids:&[f64],times:&[f64])->Result<Self,String>{
+        if ids.len()!=times.len()||ids.is_empty(){return Err("invalid panel identifiers".into());}
+        let mut keys=Vec::new();let mut rows=HashMap::new();
+        for (i,(&id,&time)) in ids.iter().zip(times).enumerate(){
+            if !id.is_finite()||!time.is_finite()||time.fract()!=0.0||time.abs()>9_007_199_254_740_991.0{return Err("panel IDs must be finite and time must be an exact integer period index".into());}
+            let key=(if id==0.0{0}else{id.to_bits()},time as i64);
+            if rows.insert(key,i).is_some(){return Err("duplicate unit-time observations".into());}keys.push(key);
+        }
+        Ok(Self{keys,rows})
+    }
+    fn offset(&self,t:isize,lag:isize)->Option<usize>{let &(unit,period)=self.keys.get(usize::try_from(t).ok()?)?;self.rows.get(&(unit,period.checked_add(i64::try_from(lag).ok()?)?)).copied()}
+}
 const FUNCTIONS: [&str; 9] = [
     "sqrt", "abs", "exp", "log", "round", "floor", "ceil", "d", "dlog",
 ];
@@ -16,8 +31,8 @@ pub fn evaluate(text: &str) -> Result<f64, String> {
 }
 
 /// The value of an expression for every observation.
-pub fn evaluate_series(text: &str, series: &Series, length: usize) -> Result<Vec<f64>, String> {
-    let mut parser = Parser::new(text, Some(series));
+pub fn evaluate_series(text: &str, series: &Series, length: usize, panel:Option<&PanelIndex>) -> Result<Vec<f64>, String> {
+    let mut parser = Parser::new(text, Some(series));parser.panel=panel;
     (0..length).map(|t| parser.value_at(t as isize)).collect()
 }
 
@@ -26,15 +41,17 @@ struct Parser<'a> {
     characters: Vec<char>,
     position: usize,
     series: Option<&'a Series>,
+    panel: Option<&'a PanelIndex>,
     t: isize,
 }
 
 impl<'a> Parser<'a> {
     fn new(text: &'a str, series: Option<&'a Series>) -> Self {
         let characters = text.trim_end().chars().collect();
-        Parser { text, characters, position: 0, series, t: 0 }
+        Parser { text, characters, position: 0, series, panel:None, t: 0 }
     }
 
+    fn offset(&self,lag:isize)->Option<usize>{if let Some(panel)=self.panel{panel.offset(self.t,lag)}else{self.t.checked_add(lag).and_then(|t|usize::try_from(t).ok())}}
     fn value_at(&mut self, t: isize) -> Result<f64, String> {
         self.position = 0;
         self.t = t;
@@ -215,6 +232,7 @@ impl<'a> Parser<'a> {
         let plain = name.strip_prefix('@').unwrap_or(&name);
 
         if name == "@trend" {
+            if self.panel.is_some(){return Err("@trend is not supported on structured panels; use the time series directly".into());}
             if self.series.is_none() {
                 return Err("@trend requires a workfile".into());
             }
@@ -244,7 +262,7 @@ impl<'a> Parser<'a> {
             offset = lag as isize;
             self.expect(')')?;
         }
-        let index = self.t.checked_add(offset).and_then(|t| usize::try_from(t).ok());
+        let index = self.offset(offset);
         Ok(index.and_then(|i| values.get(i)).copied().unwrap_or(f64::NAN))
     }
 
@@ -263,9 +281,10 @@ impl<'a> Parser<'a> {
             // differences read the argument again one observation earlier
             _ => {
                 self.position = argument;
-                self.t -= 1;
+                let original=self.t;let prior=self.offset(-1);self.t=prior.and_then(|i|isize::try_from(i).ok()).unwrap_or(-1);
                 let previous = self.sum()?;
-                self.t += 1;
+                self.t=original;
+                let previous=if prior.is_some(){previous}else{f64::NAN};
                 if name == "d" {
                     x - previous
                 } else {

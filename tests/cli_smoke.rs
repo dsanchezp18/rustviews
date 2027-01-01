@@ -19,3 +19,11 @@ fn help_and_version_work() {
         assert!(String::from_utf8(result.stdout).unwrap().contains(expected));
     }
 }
+
+#[test]
+fn panel_example_runs_end_to_end(){
+ let out=Command::new(env!("CARGO_BIN_EXE_rustviews")).args(["run","examples/panel.prg"]).current_dir(env!("CARGO_MANIFEST_DIR")).output().unwrap();
+ assert!(out.status.success(),"{}",String::from_utf8_lossy(&out.stderr));
+ let output=String::from_utf8(out.stdout).unwrap();
+ for marker in ["pooled OLS","unit fixed effects","two-way cluster CR1","balanced random effects","lag_x"]{assert!(output.contains(marker),"missing {marker}");}
+}

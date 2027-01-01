@@ -17,9 +17,19 @@ fn creation_resets_previous_workfile_and_sample() {
 
 #[test]
 fn unsupported_creation_and_trend_options_report_errors() {
-    for command in ["wfcreate u 0", "wfcreate u -1", "wfcreate u 1000001", "wfcreate u 1.5", "wfcreate q 2024q1 2025q4", "wfcreate u 3 2", "wfcreate u"] {
+    for command in ["wfcreate u 0", "wfcreate u -1", "wfcreate u 1000001", "wfcreate u 1.5", "wfcreate q 2024q0 2025q4", "wfcreate q 2025q4 2024q1", "wfcreate m 2024q1 2025q4", "wfcreate u 3 2", "wfcreate u"] {
         assert!(run(command).is_err(), "{command}");
     }
     assert!(run("wfcreate u 3\nseries t = @trend(2)").unwrap_err().contains("base dates"));
     assert!(run("!n = @trend\nseries x = 1").unwrap_err().contains("requires a workfile"));
+}
+
+
+#[test]
+fn dated_workfiles_generate_calendar_periods_and_support_samples(){
+ let out=run("wfcreate q 2024q3 2025q2\nseries t=@trend\nsmpl 2024q4 2025q1\nseries subset=t\nsmpl @all").unwrap();
+ assert_eq!(out,"t,subset\n0,NA\n1,1\n2,2\n3,NA\n");
+ let out=run("wfcreate m 2024m12 2025m2\nseries t=@trend\nsmpl 2025m1 @last\nseries d=d(t)\nsmpl @all").unwrap();
+ assert_eq!(out,"t,d\n0,NA\n1,1\n2,1\n");
+ assert_eq!(run("wfcreate a 2021 2023\nseries t=@trend").unwrap(),"t\n0\n1\n2\n");
 }

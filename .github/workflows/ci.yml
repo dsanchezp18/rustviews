@@ -35,6 +35,8 @@ jobs:
           grep -F 'lm(' translated.R
           cargo +stable run --locked --release -- run examples/econometrics.prg > econometrics.txt
           grep -F 'residual-bootstrap percentile intervals' econometrics.txt
+          cargo +stable run --locked --release -- run examples/panel.prg > panel.txt
+          grep -F 'two-way fixed effects' panel.txt
       - uses: actions/upload-artifact@v4
         with:
           name: rustviews-${{ matrix.os }}

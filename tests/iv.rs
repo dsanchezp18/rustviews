@@ -31,3 +31,16 @@ fn robust_iv_and_classical_diagnostics_match_numpy_scipy(){
 fn no_constant_iv_does_not_implicitly_add_an_instrument(){
  let out=run("noc","tsls y x @ z1").unwrap();assert!(!out.contains("sargan_statistic"));assert!(out.contains("x,1,"));
 }
+
+#[test]
+fn robust_first_stage_and_anderson_rubin_match_numpy_scipy(){
+ let out=run("robust_wald","tsls y c x @ z1 z2").unwrap();
+ let block=out.split("first_stage,excluded_instruments,robust_wald_chi2,robust_f,df_num,df_den,p_value_f\n").nth(1).unwrap();
+ let v:Vec<f64>=block.lines().next().unwrap().split(',').skip(2).map(|v|v.parse().unwrap()).collect();
+ let effective=out.lines().find_map(|l|l.strip_prefix("effective_f,")).unwrap().parse::<f64>().unwrap();assert!((effective-52.955754883689046).abs()<1e-9);
+ assert!((v[0]-121.34863951339118).abs()<1e-9);assert!((v[4]-3.788555874055908e-05).abs()<1e-12);
+ let out=run("ar","ivtest 2 y c x @ z1 z2").unwrap();
+ let value=|k:&str|out.lines().find_map(|l|l.strip_prefix(k)).unwrap().parse::<f64>().unwrap();
+ assert!((value("wald_chi2,")-12.96538343093208).abs()<1e-10);
+ assert!((value("p_value,")-0.0015296876488987234).abs()<1e-12);
+}

@@ -38,7 +38,7 @@ fn seasonal_random_walk_repeats_last_season_and_accumulates_uncertainty(){
  assert!(out.contains("SARIMA(0,0,0)(0,1,0)[4]"));let sigma=field(&out,"innovation_sd");
  let block=out.split("step,forecast,std_error,lower_95,upper_95\n").nth(1).unwrap();
  for (h,(l,v)) in block.lines().take(6).zip([29.0,30.0,32.0,28.0,29.0,30.0]).enumerate(){let a:Vec<f64>=l.split(',').map(|s|s.parse().unwrap()).collect();assert!((a[1]-v).abs()<1e-10);assert!((a[2]-sigma*((1+h/4) as f64).sqrt()).abs()<1e-10);}
- assert!(run("arima y 0 0 0 seasonal=0,1,0,4 method=ml").is_err());
+ assert!(run("arima y 0 0 0 seasonal=0,1,0,4 method=ml").is_ok());
 }
 
 #[test]
@@ -47,4 +47,19 @@ fn seasonal_ar_matches_numpy_regression(){
  assert!((field(&out,"sar1")-0.15487094).abs()<1e-5);
  assert!((field(&out,"intercept")-0.55537052).abs()<1e-5);
  assert!((field(&out,"css_rss")-222.94754371357203).abs()<1e-7);
+}
+
+#[test]
+fn seasonal_gaussian_random_walk_restores_season_and_integrated_levels(){
+ let out=run("arima y 0 0 0 seasonal=0,1,0,4 method=ml forecast=6").unwrap();let sigma=field(&out,"innovation_sd");
+ let block=out.split("step,forecast,std_error,lower_95,upper_95\n").nth(1).unwrap();
+ for (h,(l,v)) in block.lines().take(6).zip([29.0,30.0,32.0,28.0,29.0,30.0]).enumerate(){let a:Vec<f64>=l.split(',').map(|s|s.parse().unwrap()).collect();assert!((a[1]-v).abs()<1e-10);assert!((a[2]-sigma*((1+h/4) as f64).sqrt()).abs()<1e-10);}
+}
+
+#[test]
+fn seasonal_ar_ml_matches_dense_scipy_likelihood(){
+ let out=run("arima y 0 1 0 constant seasonal=1,0,0,4 method=ml forecast=3").unwrap();
+ assert!((field(&out,"log_likelihood")+90.44322100080261).abs()<1e-7);
+ assert!((field(&out,"sar1")-0.14642705).abs()<1e-5);
+ assert!((field(&out,"intercept")-0.57146663).abs()<1e-5);
 }
