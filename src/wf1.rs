@@ -43,13 +43,15 @@ fn date_labels(freq: usize, start: usize, subperiod: usize, n: usize) -> Result<
         match freq {1=>format!("{year:04}"),4=>format!("{year:04}q{}",i%freq+1),_=>format!("{year:04}m{}",i%freq+1)}
     }).collect())
 }
-pub fn open(path: &Path) -> Result<Imported,String> {
+pub fn open(path: &Path, data_only: bool) -> Result<Imported,String> {
     let file=std::fs::File::open(path).map_err(|e|format!("cannot read WF1: {e}"))?;
     let mut b=Vec::new();
     file.take((MAX_BYTES+1) as u64).read_to_end(&mut b).map_err(|e|format!("cannot read WF1: {e}"))?;
-    parse(&b)
+    parse_with_options(&b,data_only)
 }
-pub fn parse(b: &[u8]) -> Result<Imported,String> {
+#[cfg(test)]
+fn parse(b: &[u8]) -> Result<Imported,String> {parse_with_options(b,false)}
+fn parse_with_options(b: &[u8],data_only:bool) -> Result<Imported,String> {
     if b.len()>MAX_BYTES {return Err("WF1 exceeds 128 MiB import limit".into());}
     if b.starts_with(b"EViews File V01") {
         return Err("newer EViews WF1 (V01) is not yet supported; export CSV or supply a legacy MicroTSP workfile".into());
@@ -73,6 +75,7 @@ pub fn parse(b: &[u8]) -> Result<Imported,String> {
     let mut seen=HashSet::new();
     let mut spans=Vec::new();
     let mut columns=Vec::new();
+    let mut skipped=Vec::new();
     for i in 0..count {
         let p=base+70*i;
         let raw=bytes::<32>(b,p+22)?;
@@ -83,7 +86,13 @@ pub fn parse(b: &[u8]) -> Result<Imported,String> {
         }
         let kind=u16at(b,p+62)?;
         if kind==43 && name=="c" {continue;} // coefficient vector is not a series
-        if kind!=44 || name=="c" {return Err(format!("unsupported WF1 object {name} (type {kind}); only numeric series can be imported"));}
+        if kind!=44 || name=="c" {
+            // Explicit data-only import leaves unrelated objects untouched. Their
+            // pointers are not interpreted as numeric payloads.
+            if data_only && name!="c" {skipped.push(format!("{name} (type {kind})"));continue;}
+            return Err(format!("unsupported WF1 object {name} (type {kind}); use wfopen(dataonly) to import numeric series only"));
+        }
+        if u16at(b,p+4)?!=11{return Err(format!("unsupported WF1 numeric storage mode for {name}"));}
         let record_len=u32at(b,p+6)?;
         let payload_len=u32at(b,p+10)?;
         let data=offset(b,p+14)?;
@@ -105,6 +114,7 @@ pub fn parse(b: &[u8]) -> Result<Imported,String> {
         columns.push((name,values));
     }
     if columns.is_empty() {return Err("WF1 has no numeric series".into());}
+    if !skipped.is_empty(){eprintln!("WF1 non-series objects not imported: {}",skipped.join(", "));}
     Ok(Imported{labels,columns})
 }
 
@@ -127,6 +137,7 @@ mod tests {
         b[140..144].copy_from_slice(&4u32.to_le_bytes());
         for (i,(name,values)) in [(b"X".as_slice(),[1.0,2.0,1e-37,4.0]),(b"Y".as_slice(),[3.0,5.0,7.0,9.0])].into_iter().enumerate(){
             let p=base+70*i;let d=data+record*i;
+            b[p+4..p+6].copy_from_slice(&11u16.to_le_bytes());
             b[p+6..p+10].copy_from_slice(&(record as u32).to_le_bytes());
             b[p+10..p+14].copy_from_slice(&32u32.to_le_bytes());
             b[p+14..p+22].copy_from_slice(&(d as u64).to_le_bytes());
@@ -181,5 +192,23 @@ mod tests {
         let output=result.unwrap();
         assert!(output.contains("observations: 3"));
         assert!(output.ends_with("x,y,selected\n1,3,NA\n2,5,5\nNA,7,7\n4,9,NA\n"));
+    }
+    #[test]
+    fn explicit_dataonly_skips_objects_but_not_corrupt_numeric_series(){
+        let mut b=fixture(1,1,0);
+        b[302..304].copy_from_slice(&3u16.to_le_bytes());
+        assert!(parse(&b).is_err());
+        let result=parse_with_options(&b,true).unwrap();
+        assert_eq!(result.columns.len(),1);
+        assert_eq!(result.columns[0].0,"x");
+        let mut invalid=fixture(1,1,0);
+        invalid[174..176].copy_from_slice(&60u16.to_le_bytes());
+        assert!(parse_with_options(&invalid,true).err().unwrap().contains("storage mode"));
+        let folder=std::env::temp_dir().join(format!("rustviews-wf1-dataonly-{}",std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("objects.wf1"),b).unwrap();
+        let output=crate::execute(&["wfopen(dataonly) objects.wf1".into()],folder.to_str().unwrap()).unwrap();
+        std::fs::remove_dir_all(folder).unwrap();
+        assert_eq!(output,"x\n1\n2\nNA\n4\n");
     }
 }
