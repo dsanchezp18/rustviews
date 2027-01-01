@@ -55,6 +55,26 @@ impl Workfile {
                 None if !rest.contains('.') => Ok(()),
                 None => Err("equation needs a dependent variable".into()),
             },
+            "wfcreate" => {
+                // Minimal undated, non-panel workfile: wfcreate u N.
+                let words: Vec<&str> = rest.split_whitespace().collect();
+                let [frequency, count] = words.as_slice() else {
+                    return Err("expected wfcreate u <number of observations>".into());
+                };
+                if !frequency.eq_ignore_ascii_case("u") {
+                    return Err("only undated workfile creation (wfcreate u N) is supported".into());
+                }
+                let length: usize = count.parse().ok().filter(|n| (1..=1_000_000).contains(n))
+                    .ok_or("workfile size must be an integer from 1 to 1000000")?;
+                *self = Workfile {
+                    length,
+                    labels: (1..=length).map(|n| n.to_string()).collect(),
+                    sample: vec![true; length],
+                    report: std::mem::take(&mut self.report),
+                    ..Workfile::default()
+                };
+                Ok(())
+            }
             "wfopen" | "import" => {
                 let file = rest.trim_matches('"');
                 if !file.to_ascii_lowercase().ends_with(".csv") {
