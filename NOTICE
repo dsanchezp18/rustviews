@@ -1,0 +1,16 @@
+RustViews
+Copyright (c) 2026-2027 dsanchezp18
+
+RustViews as distributed in this revision is licensed under the GNU Affero General
+Public License, version 3 only. See LICENSE.
+
+Earlier versions of RustViews were distributed under MIT; that historical grant is
+not withdrawn. The original MIT notice is preserved at notices/legacy-mit.txt.
+This notice does not offer an alternative MIT license for new AGPL-only code.
+
+Third-party components and references retain their respective license terms.
+See THIRD_PARTY_DEPENDENCIES.md and THIRD_PARTY_STATS.md; a vendored source
+distribution also includes the upstream dependency license files.
+
+EViews is a registered trademark of S&P Global Inc. RustViews is independent
+and is not affiliated with or endorsed by S&P Global Inc.

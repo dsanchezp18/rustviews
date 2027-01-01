@@ -1,4 +1,8 @@
-# rustviews
+# RustViews
+
+**The open-source alternative to EViews, built in Rust.**
+
+RustViews is an independent econometrics engine targeting compatibility with EViews programs and workfiles. The official project is committed to free, open-source releases without paid editions or paywalled features. No EViews installation is required. Compatibility is still being developed and verified.
 
 Prototype: a Rust interpreter for econometrics programs, aiming to run EViews `.prg` files. The first stage expands replacement variables, `for` loops, `if` blocks, `include` and subroutines and prints the commands a program would run. `run` also loads a CSV file, creates series (lags, `log`, `d`, `dlog`) restricts the sample with `smpl` (date ranges and `if` conditions), estimates least squares (`ls`, with standard errors) and prints the results as CSV.
 
@@ -28,7 +32,9 @@ Independent project, written from scratch. Not affiliated with or endorsed by th
 
 ## License
 
-MIT, see `LICENSE`.
+RustViews is licensed as a whole under the GNU Affero General Public License version 3 only (`AGPL-3.0-only`); see [LICENSE](LICENSE). Prior versions distributed under MIT remain available under their original terms. The [historical MIT notice](notices/legacy-mit.txt) and the third-party notices remain in place; see [NOTICE](NOTICE).
+
+The official RustViews project is committed to free downloads. AGPL does not prohibit commercial use, redistribution or charging for copies. Distributors must satisfy the license's corresponding-source obligations, and modified network-accessible versions must offer their corresponding source as required by section 13. CI builds include a corresponding-source archive of the exact built revision and locked dependencies alongside the executable.
 
 ## Econometrics quick start
 
