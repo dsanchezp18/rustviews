@@ -137,3 +137,29 @@ The directory reader recognizes the NUL-terminated MicroTSP signature and object
 | `coffee.wf1`, `drkdr.wf1` | [Voteview assignment ninth](https://new.legacy.voteview.com/POLS6482_9_2001.htm) | 53 and 336 observations respectively imported; expected labels and series checked, no external numerical reference compared. |
 
 Re-run the tests after downloading the files into a single folder with the indicated names: `python tests/reference/check_wf1_public_examples.py target/release/rustviews /path/to/fixtures`. On Windows use the `.exe` binary. Requires only the Python standard library. These are still traditional WF1 files rather than compressed V01 or WF2, and do not establish compatibility with those variants.
+
+### Yale Fair macroeconomic model archive
+
+The legacy data record pointer is read as a 32-bit offset, independently of the
+following four bytes, which may contain a separate pointer. This fixes import
+of the PIM series in Yale's October 2026 model. Payload bounds, row counts,
+storage modes and overlap checks remain in place. The [current model](https://fairmodel.econ.yale.edu/eviews/eviews.htm)
+and [historical archive](https://fairmodel.econ.yale.edu/eviews/pastevs.htm)
+provide six tested traditional WF1 samples:
+
+| Archive filename | Extracted local fixture | Observations | Numeric series |
+|---|---|---:|---:|
+| FMEV961.ZIP | fair-fmev961.wf1 | 204 | 418 |
+| FMEV041.ZIP | fair-fmev041.wf1 | 224 | 580 |
+| FMEV081.ZIP | fair-fmev081.wf1 | 236 | 583 |
+| FMEV121.ZIP | fair-fmev121.wf1 | 284 | 640 |
+| FMEV161.ZIP | fair-fmev161.wf1 | 284 | 640 |
+| usev262.zip | fair-us-2026.wf1 | 312 | 293 |
+
+Run `python tests/reference/check_wf1_fair_model.py target/release/rustviews /path/to/fixtures`
+after extracting each WF1 and renaming it as above. This checks exact file
+hashes, dimensions, quarterly date labels and PIM regression spot values.
+The 2026 workfile extends to 2029q4 and includes forecasts, not only historical
+observations. Non-series objects are skipped with explicit diagnostics;
+these checks do not establish model/equation reproduction or independent
+numerical parity. No source dataset is redistributed.

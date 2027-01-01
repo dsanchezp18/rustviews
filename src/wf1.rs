@@ -98,7 +98,10 @@ fn parse_with_options(b: &[u8],data_only:bool) -> Result<Imported,String> {
         if u16at(b,p+4)?!=11{return Err(format!("unsupported WF1 numeric storage mode for {name}"));}
         let record_len=u32at(b,p+6)?;
         let payload_len=u32at(b,p+10)?;
-        let data=offset(b,p+14)?;
+        // The record stores the data pointer in its low four bytes.
+        // The following four bytes can contain a separate pointer (e.g. PIM
+        // in Yale's 2026 Fair model); treating the pair as u64 is incorrect.
+        let data=u32at(b,p+14)?;
         let required=22+n*8;
         let data_end=data.checked_add(record_len).ok_or("WF1 data offset overflow")?;
         if data<end || record_len!=required || payload_len!=n*8 || data_end>b.len() || u32at(b,data)?!=n {
@@ -175,6 +178,16 @@ mod tests {
         assert_eq!(f.columns[0].1[0],1.0);
         // Terminator itself must still be present in the file signature.
         b[21]=b'!';
+        assert!(parse(&b).is_err());
+    }
+    #[test]
+    fn permits_separate_pointer_after_series_data_pointer(){
+        let mut b=fixture(4,2024,3);
+        b[188..192].copy_from_slice(&300u32.to_le_bytes());
+        let f=parse(&b).unwrap();
+        assert_eq!(f.columns[0].1[0],1.0);
+        // The actual low 32-bit pointer remains bounds-checked.
+        b[184..188].copy_from_slice(&u32::MAX.to_le_bytes());
         assert!(parse(&b).is_err());
     }
     #[test]
