@@ -94,7 +94,7 @@ fn parse(b:&[u8],page_name:Option<&str>)->Result<Imported,String>{
     }
     if columns.is_empty(){return Err("WF2 page contains no supported numeric series".into());}
     if !skipped.is_empty(){eprintln!("WF2 non-series objects not imported: {}",skipped.join(", "));}
-    Ok(Imported{labels,columns,panel:None})
+    Ok(Imported{labels,columns,panel:None,alpha:Vec::new()})
 }
 #[cfg(test)]
 mod tests{
