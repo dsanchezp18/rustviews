@@ -11,6 +11,7 @@ use crate::{
 struct Workfile {
     names: Vec<String>,
     series: Series,
+    alpha: std::collections::HashMap<String,Vec<String>>,
     length: usize,
     // observation labels that `smpl` refers to, and the current sample
     labels: Vec<String>,
@@ -126,12 +127,14 @@ impl Workfile {
                 let mut data_only=false;
                 let mut undated=false;
                 let mut restore_panel=false;
+                let mut keep_alpha=false;
                 if let Some(options)=kw.strip_prefix("wfopen(") {
                     let options=options.strip_suffix(')').ok_or("invalid wfopen options")?;
                     for option in options.split(',') {
                         if option=="dataonly"&&!data_only {data_only=true;}
                         else if option=="undated"&&!undated {undated=true;}
                         else if option=="panel"&&!restore_panel {restore_panel=true;}
+                        else if option=="alpha"&&!keep_alpha {keep_alpha=true;}
                         else if let Some(value)=option.strip_prefix("page=") {
                             if page.is_some()||value.is_empty(){return Err("invalid workfile page selection".into());}
                             page=Some(value);
@@ -141,19 +144,21 @@ impl Workfile {
                 let file = rest.trim_matches('"');
                 let path = Path::new(folder).join(file.replace('\\', "/"));
                 let lower=file.to_ascii_lowercase();
+                if keep_alpha&&(!data_only||!lower.ends_with(".wf1")){return Err("alpha requires WF1 dataonly import".into());}
                 if restore_panel&&(!data_only||undated||!lower.ends_with(".wf1")){return Err("panel requires WF1 dataonly import without undated".into());}
                 if undated && !(data_only&&lower.ends_with(".wf1")){return Err("undated requires WF1 dataonly import".into());}
                 if data_only&&!lower.ends_with(".wf1"){return Err("dataonly currently requires WF1".into());}
                 if page.is_some()&&!lower.ends_with(".wf1")&&!lower.ends_with(".wf2"){return Err("page selection requires WF1 or WF2".into());}
                 let imported=if lower.ends_with(".wf1"){
                     let index=page.map(|v|v.parse::<usize>().ok().filter(|n|*n>0).ok_or("WF1 page must be a positive integer")).transpose()?;
-                    Some(crate::wf1::open(&path,data_only,index,undated,restore_panel)?)
+                    Some(crate::wf1::open(&path,data_only,index,undated,restore_panel,keep_alpha)?)
                 } else if lower.ends_with(".wf2"){Some(crate::wf2::open(&path,page)?)}
                     else{None};
                 if let Some(imported)=imported{
                     let length=imported.labels.len();
                     *self=Workfile{length,labels:imported.labels,sample:vec![true;length],panel:imported.panel,report:std::mem::take(&mut self.report),..Workfile::default()};
                     for (name,values) in imported.columns{self.set(&name,values);}
+                    for (name,values) in imported.alpha{self.names.push(name.clone());self.alpha.insert(name,values);}
                     return Ok(());
                 }
                 if !lower.ends_with(".csv") {
@@ -176,6 +181,7 @@ impl Workfile {
                 if name.is_empty() || !name.chars().all(|c| c.is_alphanumeric() || c == '_') {
                     return Err("unsupported series name".into());
                 }
+                if self.alpha.contains_key(&name.to_ascii_lowercase()){return Err("imported alpha series are read-only".into());}
                 if self.groups.contains_key(&name.to_ascii_lowercase())||self.named_samples.contains_key(&name.to_ascii_lowercase()){return Err("series name conflicts with a group or named sample".into());}
                 if self.panel.as_ref().is_some_and(|(id,time,_)|name.eq_ignore_ascii_case(id)||name.eq_ignore_ascii_case(time)){return Err("cannot modify structured panel identifiers; reload the workfile first".into());}
                 // outside the sample a series keeps what it had
@@ -235,7 +241,7 @@ impl Workfile {
         if name.is_empty()||!name.as_bytes()[0].is_ascii_alphabetic()||!name.bytes().all(|c|c.is_ascii_alphanumeric()||c==b'_')||name=="c"{
             return Err("invalid workfile object name".into());
         }
-        if self.series.contains_key(name)||self.groups.contains_key(name)||self.named_samples.contains_key(name)||self.var_models.contains_key(name){
+        if self.alpha.contains_key(name)||self.series.contains_key(name)||self.groups.contains_key(name)||self.named_samples.contains_key(name)||self.var_models.contains_key(name){
             return Err(format!("workfile object already exists: {name}"));
         }
         Ok(())
@@ -250,7 +256,7 @@ impl Workfile {
         if !file.to_ascii_lowercase().ends_with(".csv"){return Err("wfsave(type=csv) requires a .csv path".into());}
         let path=Path::new(folder).join(file.replace('\\',"/"));
         let mut label_name="obs".to_string();
-        while self.series.contains_key(&label_name){label_name.push('_');}
+        while self.series.contains_key(&label_name)||self.alpha.contains_key(&label_name){label_name.push('_');}
         let out=fs::OpenOptions::new().write(true).create_new(true).open(path).map_err(|e|format!("cannot create CSV (existing files are not overwritten): {e}"))?;
         let mut out=BufWriter::new(out);
         let result=(||->std::io::Result<()>{
@@ -259,7 +265,7 @@ impl Workfile {
                 let escaped=self.labels[t].replace('"',"\"\"");
                 write!(out,"\"{}\"",escaped)?;
                 for name in &self.names{
-                    let v=self.series[name][t];if v.is_finite(){write!(out,",{v}")?;}else{write!(out,",NA")?;}
+                    write!(out,",{}",self.csv_value(name,t))?;
                 }
                 writeln!(out)?;
             }
@@ -270,10 +276,41 @@ impl Workfile {
 
     fn structure_panel(&mut self,specification:&str)->Result<(),String>{
         let words:Vec<String>=specification.split_whitespace().map(str::to_ascii_lowercase).collect();
-        let [date,id]=words.as_slice() else{return Err("supported panel structure: pagestruct @date(time) id".into());};
-        let time=date.strip_prefix("@date(").and_then(|v|v.strip_suffix(')')).ok_or("supported panel structure: pagestruct @date(time) id")?;
-        let ids=self.series.get(id).ok_or("unknown numeric panel ID")?;let times=self.series.get(time).ok_or("unknown numeric panel time")?;
-        let index=arithmetic::PanelIndex::new(ids,times)?;self.panel=Some((id.clone(),time.into(),index));self.var_models.clear();Ok(())
+        let [date,id]=words.as_slice() else{return Err("supported panel structure: pagestruct @date(time[,a|q|m]) id".into());};
+        let date=date.strip_prefix("@date(").and_then(|v|v.strip_suffix(')')).ok_or("supported panel structure: pagestruct @date(time[,a|q|m]) id")?;
+        let (time,frequency)=match date.split_once(','){
+            Some((time,code))=>(time,Some(match code{"a"=>1,"q"=>4,"m"=>12,_=>return Err("unsupported EViews date frequency in pagestruct".into())})),
+            None=>(date,None),
+        };
+        let mut time_name=time.to_string();
+        let raw_times=self.series.get(time).ok_or("unknown numeric panel time")?;
+        let mut generated_times=None;
+        if let Some(freq)=frequency{
+            self.check_object_name("rv_period")?;
+            generated_times=Some(raw_times.iter().map(|&d|crate::periods::eviews_period(d,freq)).collect::<Result<Vec<_>,_>>()?);
+            time_name="rv_period".into();
+        }
+        let times=generated_times.as_ref().unwrap_or(raw_times);
+        let mut id_name=id.clone();
+        let mut generated_ids=None;
+        if let Some(ids)=self.alpha.get(id){
+            self.check_object_name("rv_unit")?;
+            let mut codes=std::collections::HashMap::new();
+            let mut numeric=Vec::with_capacity(ids.len());
+            for value in ids{
+                if value.trim().is_empty(){return Err("empty alpha panel ID".into());}
+                let next=codes.len()+1;
+                numeric.push(*codes.entry(value).or_insert(next) as f64);
+            }
+            generated_ids=Some(numeric);
+            id_name="rv_unit".into();
+        }
+        let ids=generated_ids.as_ref().or_else(||self.series.get(id)).ok_or("unknown panel ID")?;
+        let index=arithmetic::PanelIndex::new(ids,times)?;
+        if let Some(ids)=generated_ids{self.set("rv_unit",ids);}
+        if let Some(times)=generated_times{self.set("rv_period",times);}
+        self.panel=Some((id_name,time_name,index));
+        self.var_models.clear();Ok(())
     }
 
     fn dispatch_ls(&mut self,name:&str,specification:&str,method:&str)->Result<(),String>{
@@ -659,6 +696,15 @@ impl Workfile {
         Ok(())
     }
 
+    fn csv_value(&self,name:&str,t:usize)->String{
+        if let Some(values)=self.alpha.get(name){
+            return format!("\"{}\"",values[t].replace('"',"\"\""));
+        }
+        match self.series[name][t] {
+            value if value.is_nan() => "NA".to_string(),
+            value => value.to_string(),
+        }
+    }
     fn to_csv(&self) -> String {
         let mut csv = self.names.join(",");
         csv.push('\n');
@@ -666,10 +712,7 @@ impl Workfile {
             let row: Vec<String> = self
                 .names
                 .iter()
-                .map(|name| match self.series[name][t] {
-                    value if value.is_nan() => "NA".to_string(),
-                    value => value.to_string(),
-                })
+                .map(|name| self.csv_value(name,t))
                 .collect();
             csv.push_str(&row.join(","));
             csv.push('\n');

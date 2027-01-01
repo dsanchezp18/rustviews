@@ -179,7 +179,7 @@ Use `wfopen(dataonly,undated,page=3) file.wf1` for raw row extraction without
 generating date labels. Conventional CROSSID/DATEID panels are detected and
 receive row-number labels in data-only mode. Other panel structures may not
 be detected; use undated extraction and recreate the panel explicitly.
-Saved samples, alpha columns, page names, and arbitrary panel metadata are not restored. Explicit numeric panel reconstruction is described below.
+Saved samples, page names, and arbitrary panel metadata are not restored. Alpha columns are skipped by default; see opt-in import below. Explicit numeric panel reconstruction is described below.
 
 Tested against the four EViews [workfile tutorial](https://www.eviews.com/Learning/workfiles.html)
 files from the Workfiles.zip archive. The files have 1, 3, 4 and 7 pages,
@@ -208,4 +208,33 @@ The official Results_a.wf1 tutorial panel (page 3, 100 cross-sections,
 calendar periods and 75,600 lag/lead/difference values against Python's
 Gregorian calendar. Run the tutorial-page reference script above to
 reproduce. This option reconstructs numeric panel keys only; it does not
-restore arbitrary alpha IDs, saved samples, or fitted equations.
+restore arbitrary alpha IDs automatically, saved samples, or fitted equations.
+
+
+### Fixed-width alpha series and explicit text-ID panels
+
+Use `wfopen(dataonly,alpha,undated) file.wf1` to retain traditional
+fixed-width alpha records (object type 15, storage mode 66), in addition to
+numeric series. The opt-in option preserves UTF-8/ASCII text in CSV output,
+including commas and quotes. Imported alpha series are read-only; string
+expressions and other encodings are not implemented. Empty alpha values
+are preserved as empty strings. Unsupported layouts and invalid padding
+are rejected rather than guessed.
+
+To structure a panel with a text identifier, use
+`pagestruct @date(time) country` if time is already an integer period
+index. If time contains EViews calendar-day numbers, specify the frequency
+explicitly, e.g. `pagestruct @date(year,a) country` (annual; also q or m).
+RustViews retains the original columns and generates `rv_unit` (numeric
+codes in first-appearance order) and, for date conversion, `rv_period`.
+Collisions, empty IDs and duplicate unit-period pairs are errors. The
+existing panel estimator and lag engine use these generated indices.
+
+Validated with the official Data_c.wf1 country panel (36 rows) and
+Results_b.wf1 US states (50 rows), matching all 344 selected source cells
+against Panel.xls and Cross_Section.xls, including converted YEAR dates.
+Country-panel lags and fixed-effects coefficient and standard error also
+match independent calculations. With Python xlrd installed, run
+`python tests/reference/check_wf1_alpha_panel.py target/release/rustviews /path/to/extracted/archive`.
+This does not restore arbitrary saved alpha object metadata, panel
+configuration, or fitted equations.
