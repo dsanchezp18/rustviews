@@ -11,6 +11,7 @@ mod server;
 mod source;
 mod statistics;
 mod unitroot;
+mod var_model;
 mod strings;
 mod tidy;
 mod workfile;
