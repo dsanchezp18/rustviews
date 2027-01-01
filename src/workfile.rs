@@ -121,15 +121,16 @@ impl Workfile {
                 };
                 Ok(())
             }
-            kw if matches!(kw, "wfopen" | "import") || kw.starts_with("wfopen(page=") => {
+            kw if matches!(kw, "wfopen" | "import" | "wfopen(dataonly)") || kw.starts_with("wfopen(page=") => {
                 let page=if kw.starts_with("wfopen(page=") {
                     Some(kw.strip_prefix("wfopen(page=").and_then(|s|s.strip_suffix(')')).filter(|s|!s.is_empty()).ok_or("invalid WF2 page selection")?)
                 }else{None};
                 let file = rest.trim_matches('"');
                 let path = Path::new(folder).join(file.replace('\\', "/"));
                 let lower=file.to_ascii_lowercase();
+                if kw=="wfopen(dataonly)"&&!lower.ends_with(".wf1"){return Err("dataonly currently requires WF1".into());}
                 if page.is_some()&&!lower.ends_with(".wf2"){return Err("page selection requires WF2".into());}
-                let imported=if lower.ends_with(".wf1"){Some(crate::wf1::open(&path)?)}
+                let imported=if lower.ends_with(".wf1"){Some(crate::wf1::open(&path,kw=="wfopen(dataonly)")?)}
                     else if lower.ends_with(".wf2"){Some(crate::wf2::open(&path,page)?)}
                     else{None};
                 if let Some(imported)=imported{
