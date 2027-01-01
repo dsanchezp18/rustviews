@@ -7,6 +7,7 @@ mod arithmetic;
 mod condition;
 mod distributions;
 mod periods;
+mod panel;
 mod regression;
 mod instrumental;
 mod server;

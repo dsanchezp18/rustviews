@@ -44,9 +44,9 @@ fn minimize(start:Vec<f64>,objective:impl Fn(&[f64])->f64)->Option<(Vec<f64>,f64
 
 pub fn estimate(name:&str,levels:&[f64],p:usize,d:usize,q:usize,constant:bool,horizon:usize,ml:bool,seasonal:Option<(usize,usize,usize,usize)>)->Result<String,String>{
     if p>3||q>3||d>2{return Err("ARIMA supports p and q from 0 to 3 and d from 0 to 2".into());}
-    if ml&&seasonal.is_some(){return Err("seasonal ARIMA currently requires method=css".into());}
     let season=seasonal.unwrap_or((0,0,0,0));let (sp,sd,sq,period)=season;
     if seasonal.is_some()&&(sp>2||sq>2||sd>1||!(2..=24).contains(&period)||sp+sd+sq==0){return Err("seasonal ARIMA supports P,Q=0..2, D=0..1, period=2..24 and requires a nonzero seasonal order".into());}
+    if ml&&((p+sp*period).max(1)+q+sq*period>24){return Err("seasonal Gaussian likelihood supports at most 24 ARMA states".into());}
     if ml&&levels.len()>2000{return Err("ARIMA ML sample limit is 2000 observations".into());}
     if levels.len()>10000{return Err("ARIMA CSS sample limit is 10000 observations".into());}
     let mut y=levels.to_vec();let mut last=Vec::new();for _ in 0..d{last.push(*y.last().ok_or("not enough observations to difference")?);y=y.windows(2).map(|w|w[1]-w[0]).collect();}
@@ -62,10 +62,14 @@ pub fn estimate(name:&str,levels:&[f64],p:usize,d:usize,q:usize,constant:bool,ho
         let n=y.len();let sigma=(filter.rss/n as f64).sqrt()*scale;
         if !sigma.is_finite()||sigma<=0.0{return Err("invalid ARIMA innovation scale".into());}
         let loglik=-0.5*(n as f64*(1.0+(2.0*std::f64::consts::PI).ln()+2.0*sigma.ln())+filter.log_determinant);
-        let mut out=format!("ARIMA({p},{d},{q}) {name}: stationary Gaussian likelihood (conditional on initial differences)\nobservations: {n}\nparameter,estimate\n");
-        if constant{out.push_str(&format!("intercept,{}\n",c*scale));}for (i,v) in ar.iter().enumerate(){out.push_str(&format!("ar{},{}\n",i+1,v));}for (i,v) in ma.iter().enumerate(){out.push_str(&format!("ma{},{}\n",i+1,v));}
+        let model=if seasonal.is_some(){format!("SARIMA({p},{d},{q})({sp},{sd},{sq})[{period}]")}else{format!("ARIMA({p},{d},{q})")};
+        let mut out=format!("{model} {name}: stationary Gaussian likelihood (conditional on initial differences)\nobservations: {n}\nparameter,estimate\n");
+        if constant{out.push_str(&format!("intercept,{}\n",c*scale));}
+        let base=usize::from(constant)+p+q;let (_,base_ar,base_ma)=unpack(&params[..base],p,q,constant);
+        for (i,v) in base_ar.iter().enumerate(){out.push_str(&format!("ar{},{}\n",i+1,v));}for (i,v) in base_ma.iter().enumerate(){out.push_str(&format!("ma{},{}\n",i+1,v));}
+        for (i,v) in stationary(&params[base..base+sp]).iter().enumerate(){out.push_str(&format!("sar{},{}\n",i+1,v));}for (i,v) in stationary(&params[base+sp..]).iter().enumerate(){out.push_str(&format!("sma{},{}\n",i+1,-v));}
         let params=k+1;out.push_str(&format!("innovation_sd,{sigma}\nlog_likelihood,{loglik}\naic,{}\nbic,{}\nconvergence,converged\n\n",2.0*params as f64-2.0*loglik,params as f64*(n as f64).ln()-2.0*loglik));
-        if horizon>0{out.push_str(&format!("ARIMA {name}: conditional Gaussian forecast intervals (innovation uncertainty only)\nstep,forecast,std_error,lower_95,upper_95\n"));for (i,(v,se)) in filter.forecasts(horizon,&last,scale,sigma).ok_or("invalid ARIMA ML forecast")?.into_iter().enumerate(){let delta=1.959963984540054*se;out.push_str(&format!("{},{v},{se},{},{}\n",i+1,v-delta,v+delta));}out.push('\n');}
+        if horizon>0{out.push_str(&format!("ARIMA {name}: conditional Gaussian forecast intervals (innovation uncertainty only)\nstep,forecast,std_error,lower_95,upper_95\n"));for (i,(v,se)) in filter.forecasts(horizon,&last,&seasonal_history,scale,sigma).ok_or("invalid ARIMA ML forecast")?.into_iter().enumerate(){let delta=1.959963984540054*se;out.push_str(&format!("{},{v},{se},{},{}\n",i+1,v-delta,v+delta));}out.push('\n');}
         return Ok(out);
     }
     let (_,mut e)=innovations(&y,c,&ar,&ma);let n=y.len()-burn;let sigma=(rss/n as f64).sqrt()*scale;
