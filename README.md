@@ -59,7 +59,7 @@ KPSS defaults to Hobijn automatic Bartlett lag selection; `band=N` includes lags
 ARIMA uses constrained fixed orders p,q=0..3, d=0..2; seasonal CSS and Gaussian likelihood support P,Q=0..2, D=0..1, periods 2..24. Gaussian likelihood is limited to 24 ARMA states and 2,000 observations. CSS forecasts condition on estimated residuals. Gaussian likelihood is exact for the stationary differenced process conditional on initial levels and seasonal history, not diffuse full-level likelihood. Prediction intervals exclude parameter uncertainty. The optimizers can fail explicitly; automatic order selection and coefficient covariance are not implemented.
 VAR Cholesky identification depends on series order. FEVD outputs shares, not percentages. Granger tests are equation-wise classical F exclusion tests. Bootstrap bands are pointwise residual-bootstrap percentiles with fixed initial conditions (not simultaneous or bias-corrected). The bootstrap requires contiguous complete samples and bounded model size. See tests for independent numerical references.
 
-RustViews remains a prototype: proprietary workfiles, arbitrary EViews commands, and direct EViews parity are not supported. Unsupported options stop execution rather than returning invented results.
+RustViews remains a prototype: most proprietary workfile variants, arbitrary EViews commands, and direct EViews parity are not supported. Unsupported options stop execution rather than returning invented results.
 
 
 ## Panel econometrics
@@ -84,3 +84,19 @@ Run `cargo run --locked --release -- run examples/gmm.prg` for synthetic example
 - `dpd y x @ id time lags=2:4 steps=2` fits a collapsed Arellano-Bond-style first-difference model with one lag of the dependent variable and strictly exogenous controls. The dependent variable's level lags instrument its lagged difference; controls instrument themselves in differences. No intercept is used. Specify integer periods and unique numeric unit-time cells. Unbalanced panels are allowed; first differences need consecutive periods, and individually unavailable level-lag instruments are zero-filled. Only the current observation must belong to the estimation sample; lag history can precede it.
 - One-step difference GMM uses the first-difference error covariance under homoskedastic, serially independent level errors; two-step uses the unit-cluster moment covariance. Both use asymptotic unit-cluster standard errors. Two-step overidentified models report Hansen J. The residual AR(1)/AR(2) moment tests use a cluster delta method including coefficient estimation influence, not exact Stata m-test parity.
 - GMM requires identified full-rank designs, positive-definite weighting matrices and more independent observations or unit clusters than instruments; at most 64 instruments are supported. DPD lag limits are 2 through 10. No Windmeijer finite-sample correction, system GMM, time effects, or predetermined/endogenous controls are implemented. Numerical references in the regression tests use independent NumPy/SciPy calculations.
+
+
+## Legacy EViews workfile import
+
+`wfopen "path/to/data.wf1"` (or `import`) reads legacy, little-endian **New MicroTSP Workfile** files containing raw double-precision numeric series. No EViews installation is needed. Numeric series names are normalized to lowercase, the reserved coefficient vector `C` is not imported, and `RESID` is retained as a series. The exact legacy missing-value sentinel (1e-37) is mapped to NA. Undated files starting at observation 1 and annual, quarterly and monthly labels are supported; the estimation sample initially includes all observations.
+
+Example program:
+
+```
+wfopen "data4-1.wf1"
+equation eq.ls price c sqft baths bedrms
+```
+
+Validated against the real [hexView example workfile](https://github.com/cran/hexView/blob/master/inst/files/data4-1.wf1) and the independent [gretl reference dataset](https://github.com/gretl-project/gretl/blob/master/share/data/ramanathan/data4-1.gdt): all 56 data values and 14 missing residuals matched; the four regression coefficients matched NumPy least squares. Repeat the external comparison with `python tests/reference/check_legacy_wf1.py data4-1.wf1 data4-1.gdt` after building the release executable. The bundled Rust unit tests generate synthetic binary inputs to test calendar rollover, date samples, regression and malformed or truncated input, without redistributing the external data.
+
+The implementation follows the published [legacy layout investigation by Allin Cottrell](https://users.wfu.edu/cottrell/eviews_format/). **Not** a general WF1 reader: EViews File V01, compressed numeric records, nonnumeric objects, saved samples, panels, multiple pages, equations, labels and other metadata are not imported. Unsupported object types or inconsistent records fail explicitly. The input limit is 128 MiB, 1 million observations, 4096 directory records and 10 million observation-record cells. WF1 writing and WF2 import/export are not implemented. For newer EViews files, export CSV and recreate the dates or panel structure explicitly. The tidyverse translator still supports CSV only.
