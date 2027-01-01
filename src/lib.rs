@@ -22,6 +22,7 @@ mod arima_ml;
 mod strings;
 mod tidy;
 mod workfile;
+mod wf1;
 
 pub use server::serve;
 pub use tidy::translate;

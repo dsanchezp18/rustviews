@@ -120,10 +120,18 @@ impl Workfile {
             }
             "wfopen" | "import" => {
                 let file = rest.trim_matches('"');
-                if !file.to_ascii_lowercase().ends_with(".csv") {
-                    return Err("only CSV files without options are supported".into());
-                }
                 let path = Path::new(folder).join(file.replace('\\', "/"));
+                let lower=file.to_ascii_lowercase();
+                if lower.ends_with(".wf1") {
+                    let imported=crate::wf1::open(&path)?;
+                    let length=imported.labels.len();
+                    *self=Workfile{length,labels:imported.labels,sample:vec![true;length],report:std::mem::take(&mut self.report),..Workfile::default()};
+                    for (name,values) in imported.columns{self.set(&name,values);}
+                    return Ok(());
+                }
+                if !lower.ends_with(".csv") {
+                    return Err("supported imports are CSV and legacy numeric WF1; WF2, newer WF1 and EDB are not supported".into());
+                }
                 let text = fs::read_to_string(path).map_err(|_| format!("cannot read {file}"))?;
                 self.load(&text)
             }
