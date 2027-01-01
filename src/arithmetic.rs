@@ -205,6 +205,16 @@ impl<'a> Parser<'a> {
         let name = name.to_ascii_lowercase();
         let plain = name.strip_prefix('@').unwrap_or(&name);
 
+        if name == "@trend" {
+            if self.series.is_none() {
+                return Err("@trend requires a workfile".into());
+            }
+            if self.peek() == Some('(') {
+                self.position += 1;
+                self.expect(')').map_err(|_| "@trend base dates are not supported".to_string())?;
+            }
+            return Ok(if self.t < 0 { f64::NAN } else { self.t as f64 });
+        }
         if FUNCTIONS.contains(&plain) && self.peek() == Some('(') {
             return self.function(plain);
         }
