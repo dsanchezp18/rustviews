@@ -41,6 +41,10 @@ impl Workfile {
         if let Some((name, "ls")) = lower.split_once('.') {
             return self.least_squares(name, rest);
         }
+        if let Some((name, "stats")) = lower.split_once('.') {
+            if !rest.is_empty() { return Err("series.stats takes no arguments".into()); }
+            return self.describe(name, false);
+        }
         match lower.as_str() {
             "ls" => self.least_squares("", rest),
             "equation" => match rest.split_once(char::is_whitespace) {
@@ -89,8 +93,27 @@ impl Workfile {
                 Ok(())
             }
             "smpl" => self.set_sample(rest),
+            "stats" => self.describe(rest, false),
+            "cor" => self.describe(rest, true),
             _ => Err("command not supported yet".into()),
         }
+    }
+
+    fn describe(&mut self, specification: &str, correlation: bool) -> Result<(), String> {
+        if self.length == 0 { return Err("no data has been loaded".into()); }
+        let names: Vec<String> = specification.split_whitespace().map(str::to_ascii_lowercase).collect();
+        if names.is_empty() { return Err("specify at least one series".into()); }
+        if names.iter().any(|name| !name.chars().all(|c| c.is_alphanumeric() || c == '_')) {
+            return Err("only named series are supported".into());
+        }
+        let columns: Vec<&Vec<f64>> = names.iter().map(|name| self.series.get(name)
+            .ok_or_else(|| format!("unknown series: {name}"))).collect::<Result<_, _>>()?;
+        let rows: Vec<usize> = (0..self.length).filter(|&t| self.sample[t] && columns.iter().all(|c| c[t].is_finite())).collect();
+        if rows.is_empty() { return Err("no complete observations".into()); }
+        let complete: Vec<Vec<f64>> = columns.iter().map(|c| rows.iter().map(|&t| c[t]).collect()).collect();
+        let report = if correlation { crate::statistics::correlation(&names, &complete) } else { crate::statistics::describe(&names, &complete) };
+        self.report.push_str(&report);
+        Ok(())
     }
 
     /// `smpl @all`, one or more `start end` pairs such as `2001q1 @last`, and an
