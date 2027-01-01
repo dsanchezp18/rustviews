@@ -10,6 +10,7 @@ mod regression;
 mod server;
 mod source;
 mod statistics;
+mod unitroot;
 mod strings;
 mod tidy;
 mod workfile;
