@@ -18,6 +18,8 @@ struct Workfile {
     report: String,
     var_models: std::collections::HashMap<String, crate::var_model::Model>,
     panel: Option<(String,String,arithmetic::PanelIndex)>,
+    named_samples: std::collections::HashMap<String,String>,
+    groups: std::collections::HashMap<String,Vec<String>>,
 }
 
 /// Execute expanded commands and return the equation results, then every series
@@ -67,9 +69,10 @@ impl Workfile {
         if let Some((name, "ls")) = lower.split_once('.') {
             return self.least_squares(name, rest);
         }
-        if let Some((name, "stats")) = lower.split_once('.') {
-            if !rest.is_empty() { return Err("series.stats takes no arguments".into()); }
-            return self.describe(name, false);
+        if let Some((name, method @ ("stats" | "cor"))) = lower.split_once('.') {
+            if !rest.is_empty() { return Err("stats/cor takes no arguments".into()); }
+            let terms=self.groups.get(name).map(|v|v.join(" ")).unwrap_or_else(||name.to_string());
+            return self.describe(&terms, method=="cor");
         }
         if let Some((name, method)) = lower.split_once('.') {
             if method.starts_with("uroot(") {
@@ -118,19 +121,25 @@ impl Workfile {
                 };
                 Ok(())
             }
-            "wfopen" | "import" => {
+            kw if matches!(kw, "wfopen" | "import") || kw.starts_with("wfopen(page=") => {
+                let page=if kw.starts_with("wfopen(page=") {
+                    Some(kw.strip_prefix("wfopen(page=").and_then(|s|s.strip_suffix(')')).filter(|s|!s.is_empty()).ok_or("invalid WF2 page selection")?)
+                }else{None};
                 let file = rest.trim_matches('"');
                 let path = Path::new(folder).join(file.replace('\\', "/"));
                 let lower=file.to_ascii_lowercase();
-                if lower.ends_with(".wf1") {
-                    let imported=crate::wf1::open(&path)?;
+                if page.is_some()&&!lower.ends_with(".wf2"){return Err("page selection requires WF2".into());}
+                let imported=if lower.ends_with(".wf1"){Some(crate::wf1::open(&path)?)}
+                    else if lower.ends_with(".wf2"){Some(crate::wf2::open(&path,page)?)}
+                    else{None};
+                if let Some(imported)=imported{
                     let length=imported.labels.len();
                     *self=Workfile{length,labels:imported.labels,sample:vec![true;length],report:std::mem::take(&mut self.report),..Workfile::default()};
                     for (name,values) in imported.columns{self.set(&name,values);}
                     return Ok(());
                 }
                 if !lower.ends_with(".csv") {
-                    return Err("supported imports are CSV and legacy numeric WF1; WF2, newer WF1 and EDB are not supported".into());
+                    return Err("supported imports are CSV, legacy numeric WF1 and experimental WF2".into());
                 }
                 let text = fs::read_to_string(path).map_err(|_| format!("cannot read {file}"))?;
                 self.load(&text)
@@ -149,6 +158,7 @@ impl Workfile {
                 if name.is_empty() || !name.chars().all(|c| c.is_alphanumeric() || c == '_') {
                     return Err("unsupported series name".into());
                 }
+                if self.groups.contains_key(&name.to_ascii_lowercase())||self.named_samples.contains_key(&name.to_ascii_lowercase()){return Err("series name conflicts with a group or named sample".into());}
                 if self.panel.as_ref().is_some_and(|(id,time,_)|name.eq_ignore_ascii_case(id)||name.eq_ignore_ascii_case(time)){return Err("cannot modify structured panel identifiers; reload the workfile first".into());}
                 // outside the sample a series keeps what it had
                 let previous = self.series.get(&name.to_ascii_lowercase());
@@ -160,7 +170,39 @@ impl Workfile {
                 self.set(name, values);
                 Ok(())
             }
-            "smpl" => self.set_sample(rest),
+            "smpl" => {
+                let specification=self.named_samples.get(&rest.to_ascii_lowercase()).cloned().unwrap_or_else(||rest.into());
+                self.set_sample(&specification)
+            },
+            "sample" => {
+                let (name,spec)=rest.split_once(char::is_whitespace).ok_or("expected sample NAME RANGE [if CONDITION]")?;
+                let name=name.to_ascii_lowercase();
+                self.check_object_name(&name)?;
+                let previous=self.sample.clone();
+                let result=self.set_sample(spec.trim());
+                self.sample=previous;
+                result?;
+                if self.named_samples.len()>=256{return Err("named sample limit exceeded".into());}
+                self.named_samples.insert(name,spec.trim().into());Ok(())
+            },
+            "group" => {
+                let words:Vec<String>=rest.split_whitespace().map(str::to_ascii_lowercase).collect();
+                let (name,members)=words.split_first().ok_or("expected group NAME SERIES...")?;
+                self.check_object_name(name)?;
+                if members.is_empty()||members.iter().any(|m|!self.series.contains_key(m))||members.iter().collect::<HashSet<_>>().len()!=members.len(){
+                    return Err("group requires distinct existing numeric series".into());
+                }
+                if self.groups.len()>=256{return Err("group limit exceeded".into());}
+                self.groups.insert(name.clone(),members.to_vec());Ok(())
+            },
+            "copy" => {
+                let words:Vec<String>=rest.split_whitespace().map(str::to_ascii_lowercase).collect();
+                let [source,target]=words.as_slice() else{return Err("expected copy SOURCE TARGET".into());};
+                self.check_object_name(target)?;
+                let values=self.series.get(source).ok_or("unknown numeric series to copy")?.clone();
+                self.set(target,values);Ok(())
+            },
+            "wfsave(type=csv)" => self.save_csv(rest,folder),
             "var" => self.vector_autoregression(rest),
             "panel" => self.panel_regression(rest),
             "arima" => self.arima(rest),
@@ -168,6 +210,44 @@ impl Workfile {
             "cor" => self.describe(rest, true),
             _ => Err("command not supported yet".into()),
         }
+    }
+
+    fn check_object_name(&self,name:&str)->Result<(),String>{
+        if self.length==0{return Err("no data has been loaded".into());}
+        if name.is_empty()||!name.as_bytes()[0].is_ascii_alphabetic()||!name.bytes().all(|c|c.is_ascii_alphanumeric()||c==b'_')||name=="c"{
+            return Err("invalid workfile object name".into());
+        }
+        if self.series.contains_key(name)||self.groups.contains_key(name)||self.named_samples.contains_key(name)||self.var_models.contains_key(name){
+            return Err(format!("workfile object already exists: {name}"));
+        }
+        Ok(())
+    }
+
+    // Export all observations and numeric series, with an explicit observation
+    // label column. Never overwrite files, and only write a .csv destination.
+    fn save_csv(&self,rest:&str,folder:&str)->Result<(),String>{
+        use std::io::{BufWriter,Write};
+        if self.length==0||self.names.is_empty(){return Err("no numeric data to save".into());}
+        let file=rest.trim_matches('"');
+        if !file.to_ascii_lowercase().ends_with(".csv"){return Err("wfsave(type=csv) requires a .csv path".into());}
+        let path=Path::new(folder).join(file.replace('\\',"/"));
+        let mut label_name="obs".to_string();
+        while self.series.contains_key(&label_name){label_name.push('_');}
+        let out=fs::OpenOptions::new().write(true).create_new(true).open(path).map_err(|e|format!("cannot create CSV (existing files are not overwritten): {e}"))?;
+        let mut out=BufWriter::new(out);
+        let result=(||->std::io::Result<()>{
+            writeln!(out,"{},{}",label_name,self.names.join(","))?;
+            for t in 0..self.length{
+                let escaped=self.labels[t].replace('"',"\"\"");
+                write!(out,"\"{}\"",escaped)?;
+                for name in &self.names{
+                    let v=self.series[name][t];if v.is_finite(){write!(out,",{v}")?;}else{write!(out,",NA")?;}
+                }
+                writeln!(out)?;
+            }
+            out.flush()
+        })();
+        result.map_err(|e|format!("CSV write failed: {e}"))
     }
 
     fn structure_panel(&mut self,specification:&str)->Result<(),String>{

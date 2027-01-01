@@ -40,6 +40,8 @@ jobs:
           cargo +stable run --locked --release -- run examples/gmm.prg > gmm.txt
           grep -F 'Dynamic panel difference GMM' gmm.txt
           grep -F 'rank_minimum_distance,' gmm.txt
+          cargo +stable run --locked --release -- run examples/workfiles.prg > workfiles.txt
+          grep -F 'gdp,investment,original_gdp' workfiles.txt
       - uses: actions/upload-artifact@v4
         with:
           name: rustviews-${{ matrix.os }}
@@ -48,6 +50,7 @@ jobs:
             target/release/rustviews.exe
             LICENSE
             THIRD_PARTY_STATS.md
+            THIRD_PARTY_DEPENDENCIES.md
             README.md
             examples/
           if-no-files-found: error

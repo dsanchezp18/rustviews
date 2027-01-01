@@ -23,6 +23,7 @@ mod strings;
 mod tidy;
 mod workfile;
 mod wf1;
+mod wf2;
 
 pub use server::serve;
 pub use tidy::translate;
