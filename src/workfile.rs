@@ -45,6 +45,13 @@ impl Workfile {
             if !rest.is_empty() { return Err("series.stats takes no arguments".into()); }
             return self.describe(name, false);
         }
+        if let Some((name, method)) = lower.split_once('.') {
+            if method.starts_with("uroot(") {
+                if !rest.is_empty() { return Err("series.uroot takes no trailing arguments".into()); }
+                return self.unit_root(name, method);
+            }
+        }
+        if lower.starts_with("uroot(") { return self.unit_root(rest, &lower); }
         match lower.as_str() {
             "ls" => self.least_squares("", rest),
             "equation" => match rest.split_once(char::is_whitespace) {
@@ -97,6 +104,16 @@ impl Workfile {
             "cor" => self.describe(rest, true),
             _ => Err("command not supported yet".into()),
         }
+    }
+
+    fn unit_root(&mut self, name: &str, method: &str) -> Result<(), String> {
+        if self.length == 0 { return Err("no data has been loaded".into()); }
+        let name = name.trim().to_ascii_lowercase();
+        let values = self.series.get(&name).ok_or_else(|| format!("unknown series: {name}"))?;
+        let options = crate::unitroot::AdfOptions::parse(method)?;
+        let report = crate::unitroot::adf(&name, values, &self.sample, options)?;
+        self.report.push_str(&report);
+        Ok(())
     }
 
     fn describe(&mut self, specification: &str, correlation: bool) -> Result<(), String> {
