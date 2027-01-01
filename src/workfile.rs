@@ -1,6 +1,6 @@
 //! The data side of a program: CSV files, series and equations.
 
-use std::{fs, path::Path};
+use std::{collections::HashSet, fs, path::Path};
 
 use crate::{
     arithmetic::{self, Series},
@@ -249,8 +249,21 @@ impl Workfile {
             .lines()
             .filter(|line| !line.trim().is_empty())
             .map(fields);
-        let header = rows.next().ok_or("empty CSV file")?;
-        let rows: Vec<Vec<String>> = rows.collect();
+        let header = rows.next().ok_or("empty CSV file")??;
+        let mut names = HashSet::new();
+        for name in &header {
+            let name = name.trim().to_ascii_lowercase();
+            if name.is_empty() {
+                return Err("empty CSV column name".into());
+            }
+            if !names.insert(name.clone()) {
+                return Err(format!("duplicate CSV column: {name}"));
+            }
+        }
+        let rows: Vec<Vec<String>> = rows.collect::<Result<_, _>>()?;
+        if rows.is_empty() {
+            return Err("CSV contains no observations".into());
+        }
         if rows.iter().any(|row| row.len() != header.len()) {
             return Err("CSV rows have different numbers of fields".into());
         }
@@ -267,12 +280,20 @@ impl Workfile {
             let values: Option<Vec<f64>> = rows
                 .iter()
                 .map(|row| match row[column].trim() {
-                    "" | "NA" => Some(f64::NAN),
+                    cell if cell.is_empty() || cell.eq_ignore_ascii_case("NA") => Some(f64::NAN),
                     cell => cell.parse().ok(),
                 })
                 .collect();
             match values {
-                Some(values) => self.set(name.trim(), values),
+                Some(values) => {
+                    let name = name.trim();
+                    if !name.chars().next().is_some_and(|c| c.is_alphabetic() || c == '_')
+                        || !name.chars().all(|c| c.is_alphanumeric() || c == '_')
+                    {
+                        return Err(format!("unsupported numeric CSV column name: {name}"));
+                    }
+                    self.set(name, values);
+                }
                 None => eprintln!("column {name} is not numeric and was not loaded"),
             }
         }
@@ -306,7 +327,7 @@ fn labels(rows: &[Vec<String>]) -> Vec<String> {
     let consecutive = first.windows(2).all(|pair| {
         matches!(
             (pair[0].parse::<i64>(), pair[1].parse::<i64>()),
-            (Ok(a), Ok(b)) if b == a + 1
+            (Ok(a), Ok(b)) if a.checked_add(1) == Some(b)
         )
     });
     if first.len() == rows.len() && (is_text || consecutive) {
@@ -317,9 +338,9 @@ fn labels(rows: &[Vec<String>]) -> Vec<String> {
 }
 
 /// Split one CSV line; quoted fields may contain commas and doubled quotes.
-fn fields(line: &str) -> Vec<String> {
+fn fields(line: &str) -> Result<Vec<String>, String> {
     let mut fields = vec![String::new()];
-    let mut quoted = false;
+    let (mut quoted, mut closed) = (false, false);
     let mut characters = line.chars().peekable();
     while let Some(character) = characters.next() {
         match character {
@@ -327,10 +348,26 @@ fn fields(line: &str) -> Vec<String> {
                 characters.next();
                 fields.last_mut().unwrap().push('"');
             }
-            '"' => quoted = !quoted,
-            ',' if !quoted => fields.push(String::new()),
+            '"' if quoted => {
+                quoted = false;
+                closed = true;
+            }
+            '"' if !closed && fields.last().unwrap().trim().is_empty() => {
+                fields.last_mut().unwrap().clear();
+                quoted = true;
+            }
+            '"' => return Err("unexpected quote in CSV field".into()),
+            ',' if !quoted => {
+                fields.push(String::new());
+                closed = false;
+            }
+            c if closed && c.is_whitespace() => {},
+            _ if closed => return Err("unexpected text after quoted CSV field".into()),
             c => fields.last_mut().unwrap().push(c),
         }
     }
-    fields
+    if quoted {
+        return Err("unclosed quoted CSV field (multiline fields are not supported)".into());
+    }
+    Ok(fields)
 }
